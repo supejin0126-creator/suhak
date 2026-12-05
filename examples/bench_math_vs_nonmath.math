@@ -1,0 +1,96 @@
+// suhak v2 flagship demo:
+// Fast native math (inlined fn + AVX2/MT + RTX 4060 CUDA) vs ~1/5x Python non-math strings
+
+fn axpy_step(a, x, y) {
+    return a * x + y
+}
+
+fn matmul_check(n) {
+    let ma = vec(n * n, 0.5)
+    let mb = vec(n * n, 0.25)
+    let mc = matmul(ma, mb, n)
+    return mc[0]
+}
+
+// 1. Vector math: 2M elements x 50 reps AXPY (inlined fn -> VecPlan) + dot = 400M FLOPs
+let n = 2000000
+let reps = 50
+let x = vec(n, 1.25)
+let y = vec(n, 0.75)
+let a = 0.001
+
+// Warmup JIT/CUDA module & pool once before timing steady-state math
+for i in 0..n {
+    y[i] = axpy_step(a, x[i], y[i])
+}
+let warm_dot = dot(x, y)
+
+let t_vec0 = clock()
+let dot_acc = 0.0
+for r in 0..reps {
+    for i in 0..n {
+        y[i] = axpy_step(a, x[i], y[i])
+    }
+    dot_acc = dot_acc + dot(x, y)
+}
+let t_vec1 = clock()
+
+// 2. Transcendental vector loop: 1M elements of sin^2 + cos^2 + exp/log check
+let tn = 1000000
+let angles = vec(tn, 0.7)
+let trig_out = vec(tn)
+let t_trig0 = clock()
+for i in 0..tn {
+    trig_out[i] = sin(angles[i]) * sin(angles[i]) + cos(angles[i]) * cos(angles[i])
+}
+let trig_sum = sum(trig_out)
+let t_trig1 = clock()
+
+// 3. Dense Matmul: 512x512 (268.4M FLOPs)
+let mn = 512
+let ma = vec(mn * mn, 0.5)
+let mb = vec(mn * mn, 0.25)
+let t_mm0 = clock()
+let mc = matmul(ma, mb, mn)
+let mm_sum = sum(mc)
+let t_mm1 = clock()
+
+// 4. Tiny non-math loop: 100,000 iterations of string concat + eq + len (~1/5x Python speed)
+let t_str0 = clock()
+let base = "suhak"
+let str_acc = 0.0
+for i in 0..100000 {
+    let s = base + "!"
+    let eq = s == "suhak!"
+    str_acc = str_acc + eq + len(s)
+}
+let t_str1 = clock()
+
+let vec_ms = (t_vec1 - t_vec0) * 1000.0
+let trig_ms = (t_trig1 - t_trig0) * 1000.0
+let mm_ms = (t_mm1 - t_mm0) * 1000.0
+let total_math_ms = vec_ms + trig_ms + mm_ms
+let nonmath_ms = (t_str1 - t_str0) * 1000.0
+
+print("warm_dot + dot_acc:")
+print(warm_dot + dot_acc)
+print("trig_sum (expect 1000000):")
+print(trig_sum)
+print("matmul(512) sum:")
+print(mm_sum)
+print("matmul_check(4):")
+print(matmul_check(4))
+print("vec_math_ms (400M FLOPs):")
+print(vec_ms)
+print("trig_ms (1M sin^2+cos^2):")
+print(trig_ms)
+print("matmul_512_ms (268.4M FLOPs):")
+print(mm_ms)
+print("total_math_ms (~670M+ FLOPs):")
+print(total_math_ms)
+print("nonmath_100k_ms (str concat+eq+len):")
+print(nonmath_ms)
+print("nonmath_vs_math_ratio:")
+print(nonmath_ms / total_math_ms)
+print("str_acc (expect 700000):")
+print(str_acc)
