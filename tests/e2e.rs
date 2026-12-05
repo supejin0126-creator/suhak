@@ -593,3 +593,238 @@ print(t3 - t2)
         "expected 100k tiny string ops ({str_s:.6}s) >> 200M FLOPs math ({math_s:.6}s)"
     );
 }
+
+#[test]
+fn fp32_vec32_and_matmul32_accuracy_and_tails() {
+    let lines = run_ok_lines(
+        "fp32_all",
+        r#"
+// Tail lengths covering 0..65 (8-wide & 32-wide AVX2 FP32 + scalar tails)
+let lens = vec(8)
+lens[0] = 0
+lens[1] = 1
+lens[2] = 7
+lens[3] = 8
+lens[4] = 15
+lens[5] = 31
+lens[6] = 33
+lens[7] = 65
+
+for idx in 0..8 {
+    let n = lens[idx]
+    let a = vec32(n, 2.0)
+    let b = vec32(n, 3.0)
+    let c = vec32(n)
+    for i in 0..n {
+        c[i] = 2.0 * a[i] + b[i]
+    }
+    let r = 0.0
+    for i in 0..n {
+        r = r + a[i] * c[i]
+    }
+    print(sum(c))
+    print(dot(a, c))
+    print(r)
+    print(len(c))
+}
+
+// Large FP32 GPU trig + AXPY + host mutation coherency
+let ln = 200000
+let x = vec32(ln, 0.5)
+let y = vec32(ln)
+for i in 0..ln {
+    y[i] = sin(x[i]) * sin(x[i]) + cos(x[i]) * cos(x[i])
+}
+print(sum(y))
+y[0] = 50.0
+let ones = vec32(ln, 1.0)
+print(dot(y, ones))
+
+// Non-multiple-of-16 rectangular matmul32 (CPU & GPU/WMMA)
+let ra = vec32(15, 2.0)
+let rb = vec32(20, 1.5)
+let rc = matmul32(ra, rb, 3, 5, 4)
+print(rc[0])
+print(sum(rc))
+
+// Large non-multiple-of-16 matmul32 (260 x 130 * 130 x 265)
+let ga = vec32(260 * 130, 0.5)
+let gb = vec32(130 * 265, 0.25)
+let gc = matmul32(ga, gb, 260, 130, 265)
+print(gc[0])
+print(gc[260 * 265 - 1])
+print(sum(gc))
+"#,
+    );
+    let expected_lens = [0.0, 1.0, 7.0, 8.0, 15.0, 31.0, 33.0, 65.0];
+    for (idx, &n) in expected_lens.iter().enumerate() {
+        let base = idx * 4;
+        assert_num_eq(&lines[base], n * 7.0, 1e-4);
+        assert_num_eq(&lines[base + 1], n * 14.0, 1e-4);
+        assert_num_eq(&lines[base + 2], n * 14.0, 1e-4);
+        assert_num_eq(&lines[base + 3], n, 1e-9);
+    }
+    let off = 32;
+    assert_num_eq(&lines[off], 200000.0, 1.0);
+    assert_num_eq(&lines[off + 1], 200049.0, 1.0);
+    assert_num_eq(&lines[off + 2], 15.0, 1e-4);
+    assert_num_eq(&lines[off + 3], 180.0, 1e-3);
+    assert_num_eq(&lines[off + 4], 16.25, 1e-4);
+    assert_num_eq(&lines[off + 5], 16.25, 1e-4);
+    assert_num_eq(&lines[off + 6], 260.0 * 265.0 * 16.25, 1.0);
+
+    let bad_mm32 = compile_and_run(
+        "mm32_bad",
+        "let a = vec32(4, 1.0)\nlet b = vec32(5, 1.0)\nlet c = matmul32(a, b, 2)\n",
+    );
+    assert!(!bad_mm32.status.success());
+}
+
+#[test]
+fn scope_rc_autofree_strings_and_gpu_vram_stress() {
+    let lines = run_ok_lines(
+        "rc_stress",
+        r#"
+fn make_str(a, b) {
+    let tmp = a + "-"
+    return tmp + b
+}
+
+fn make_vec(n, val) {
+    let local_tmp = vec(n, 1.0)
+    let out = vec(n, val + local_tmp[0] - 1.0)
+    return out
+}
+
+// Self-reassignment & chained temp expressions (must never UAF)
+let s = "a"
+for i in 0..5 {
+    s = s + "!"
+}
+print(s)
+print(len((s + "x") + ("y" + "z")))
+print(("ab" + "cd") == ("a" + "bcd"))
+
+// Returned managed values outlive callee locals
+let rs = make_str("su", "hak")
+print(rs)
+let rv = make_vec(16, 3.0)
+let alias_v = rv
+rv = vec(16, 9.0)
+print(sum(alias_v))
+print(sum(rv))
+
+// Stress repeated GPU vec32 & matmul32 allocations inside loop scopes (verifies HeapFree + cuMemFree_v2)
+let vram_acc = 0.0
+for i in 0..24 {
+    let big = vec32(524288, 1.0)
+    vram_acc = vram_acc + sum(big)
+}
+let mm_acc = 0.0
+for i in 0..10 {
+    let a = vec32(256 * 256, 0.5)
+    let b = vec32(256 * 256, 0.25)
+    let c = matmul32(a, b, 256)
+    mm_acc = mm_acc + c[0]
+}
+let str_acc = 0.0
+let base = "mem"
+for i in 0..50000 {
+    let t = base + "_ok"
+    str_acc = str_acc + len(t)
+}
+print(vram_acc)
+print(mm_acc)
+print(str_acc)
+"#,
+    );
+    assert_eq!(lines[0], "a!!!!!");
+    assert_num_eq(&lines[1], 9.0, 1e-9);
+    assert_num_eq(&lines[2], 1.0, 1e-9);
+    assert_eq!(lines[3], "su-hak");
+    assert_num_eq(&lines[4], 48.0, 1e-9);
+    assert_num_eq(&lines[5], 144.0, 1e-9);
+    assert_num_eq(&lines[6], 24.0 * 524288.0, 1.0);
+    assert_num_eq(&lines[7], 10.0 * 256.0 * 0.5 * 0.25, 1e-3);
+    assert_num_eq(&lines[8], 50000.0 * 6.0, 1e-9);
+}
+
+#[test]
+fn diagnostic_flags_dump_ir_dump_ptx_trace_tier() {
+    let dir = TempDir::new("diag");
+    let src = r#"
+let a = vec32(256 * 256, 0.5)
+let b = vec32(256 * 256, 0.25)
+let c = matmul32(a, b, 256)
+let x = vec32(1024, 2.0)
+let y = vec32(1024, 1.0)
+for i in 0..1024 {
+    y[i] = 3.0 * x[i] + y[i]
+}
+print(c[0])
+print(sum(y))
+"#;
+    let math_path = dir.write("diag.math", src);
+    let exe_plain = dir.0.join("plain.exe");
+    let exe_trace = dir.0.join("trace.exe");
+
+    // 1. Plain build: no trace output on stderr
+    let b_plain = Command::new(suhak_bin())
+        .args(["build", math_path.to_str().unwrap(), "-o", exe_plain.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(b_plain.status.success());
+    let run_plain = Command::new(&exe_plain).output().unwrap();
+    assert!(run_plain.status.success());
+    assert!(
+        run_plain.stderr.is_empty(),
+        "expected empty stderr without --trace-tier, got {}",
+        String::from_utf8_lossy(&run_plain.stderr)
+    );
+
+    // 2. Build with --dump-ir --dump-ptx --trace-tier
+    let b_diag = Command::new(suhak_bin())
+        .args([
+            "build",
+            math_path.to_str().unwrap(),
+            "-o",
+            exe_trace.to_str().unwrap(),
+            "--dump-ir",
+            "--dump-ptx",
+            "--trace-tier",
+        ])
+        .output()
+        .unwrap();
+    assert!(b_diag.status.success());
+    let b_err = String::from_utf8_lossy(&b_diag.stderr);
+    assert!(b_err.contains("VecPlan<f32>"), "missing VecPlan<f32> in IR dump:\n{b_err}");
+    assert!(b_err.contains(".entry"), "missing .entry in PTX dump:\n{b_err}");
+    assert!(b_err.contains("wmma"), "missing wmma in PTX dump:\n{b_err}");
+
+    let run_trace = Command::new(&exe_trace).output().unwrap();
+    assert!(run_trace.status.success());
+    let t_err = String::from_utf8_lossy(&run_trace.stderr);
+    assert!(
+        t_err.contains("CPU-") || t_err.contains("GPU-PTX"),
+        "expected tier trace on stderr, got:\n{t_err}"
+    );
+    let out_lines: Vec<_> = String::from_utf8(run_trace.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_num_eq(&out_lines[0], 32.0, 1e-4);
+    assert_num_eq(&out_lines[1], 1024.0 * 7.0, 1e-2);
+
+    // 3. `suhak run` with diagnostic flags forwards stderr & cleans up temp exe
+    let before = count_suhak_temps();
+    let run_cli = Command::new(suhak_bin())
+        .args(["run", math_path.to_str().unwrap(), "--dump-ir", "--trace-tier"])
+        .output()
+        .unwrap();
+    assert!(run_cli.status.success());
+    let r_err = String::from_utf8_lossy(&run_cli.stderr);
+    assert!(r_err.contains("VecPlan<f32>"));
+    assert!(r_err.contains("CPU-") || r_err.contains("GPU-PTX"));
+    assert_eq!(before, count_suhak_temps(), "temp exe leaked after diag run");
+}

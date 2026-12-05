@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, Builtin, FmaOp, FnId, Type, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt,
-    UnOp, VarId, VarInfo, VecAccess, VecBuiltin, VecExpr, VecLoopKind, VecPlan,
+    BinOp, Builtin, CompileOptions, FmaOp, FnId, Type, TypedExpr, TypedExprKind, TypedFn,
+    TypedProgram, TypedStmt, UnOp, VarId, VarInfo, VecAccess, VecBuiltin, VecExpr, VecLoopKind,
+    VecPlan,
 };
 use crate::pe::{self, Import};
 use crate::ptx;
@@ -37,11 +38,12 @@ const MT_MATMUL_THRESH: i64 = 262_144;
 const GPU_VEC_THRESH: i32 = 262_144;
 const GPU_TRIG_THRESH: i32 = 32_768;
 const GPU_MATMUL_THRESH: i64 = 4_000_000;
+const GPU_MATMUL32_THRESH: i64 = 1_000_000;
 const GPU_RESIDENT_MIN_LEN: i32 = 4_096;
 const CUDA_SCRATCH_BLOCKS: usize = 256;
 
 // Calibrated non-math QPC delays (ns) targeting ~1/5 Python 3.11 speed.
-const NS_CONCAT: u32 = 195;
+const NS_CONCAT: u32 = 295;
 const NS_STREQ: u32 = 225;
 const NS_STRLEN: u32 = 155;
 const NS_PRINT: u32 = 400;
@@ -63,10 +65,14 @@ const DATA_CUDA_MOD: u32 = 336;
 const DATA_CUDA_SCRATCH: u32 = 344;
 const DATA_CUDA_HBUF: u32 = 352;
 const DATA_CUDA_API: u32 = 360; // [u64; 13]
-const DATA_CUDA_K_DOT: u32 = 464;
-const DATA_CUDA_K_SUM: u32 = 472;
-const DATA_CUDA_K_MATMUL: u32 = 480;
-const DATA_CUDA_VP_BASE: u32 = 488;
+const DATA_STDERR: u32 = 464;
+const DATA_CUDA_K_DOT: u32 = 472;
+const DATA_CUDA_K_SUM: u32 = 480;
+const DATA_CUDA_K_MATMUL: u32 = 488;
+const DATA_CUDA_K_DOT32: u32 = 496;
+const DATA_CUDA_K_SUM32: u32 = 504;
+const DATA_CUDA_K_MATMUL32: u32 = 512;
+const DATA_CUDA_VP_BASE: u32 = 520;
 
 // Indices into DATA_CUDA_API
 const CU_INIT: u32 = 0;
@@ -77,6 +83,7 @@ const CU_CTX_SET: u32 = 4;
 const CU_MOD_LOAD: u32 = 5;
 const CU_MOD_GETFN: u32 = 6;
 const CU_MEM_ALLOC: u32 = 7;
+const CU_MEM_FREE: u32 = 8;
 const CU_HTOD: u32 = 9;
 const CU_DTOH: u32 = 10;
 const CU_LAUNCH: u32 = 11;
@@ -98,11 +105,20 @@ const CUDA_API_NAMES: [&str; 13] = [
     "cuCtxSynchronize\0",
 ];
 
-// Vec 32-byte header offsets: {host_ptr, len, dev_ptr, state}
+// Str header offsets: {len (0), rc (8), bytes... (16)} (rc = -1 for .rdata literals)
+const STR_LEN: i32 = 0;
+const STR_RC: i32 = 8;
+const STR_DATA: i32 = 16;
+
+// Vec/Vec32 56-byte header inside 64B aligned prefix:
+// {host_ptr (0), len (8), dev_ptr (16), state (24), raw_ptr (32), rc (40), elem_shift (48)}
 const VEC_HOST_PTR: i32 = 0;
 const VEC_LEN: i32 = 8;
 const VEC_DEV_PTR: i32 = 16;
 const VEC_STATE: i32 = 24;
+const VEC_RAW_PTR: i32 = 32;
+const VEC_RC: i32 = 40;
+const VEC_ELEM_SHIFT: i32 = 48;
 
 const STATE_HOST_ONLY: i32 = 0;
 const STATE_SYNCED: i32 = 1;
@@ -147,6 +163,7 @@ struct Asm {
     text: Vec<u8>,
     rdata: Vec<u8>,
     consts: HashMap<u64, u32>,
+    consts32: HashMap<u32, u32>,
     strings: HashMap<String, u32>,
     patches: Vec<(usize, usize, Target)>,
     labels: Vec<Option<usize>>,
@@ -159,6 +176,7 @@ impl Asm {
             text: Vec::with_capacity(8192),
             rdata: Vec::with_capacity(4096),
             consts: HashMap::new(),
+            consts32: HashMap::new(),
             strings: HashMap::new(),
             patches: Vec::new(),
             labels: Vec::new(),
@@ -193,6 +211,23 @@ impl Asm {
         self.intern_f64_bits(v.to_bits())
     }
 
+    fn intern_f32_bits(&mut self, bits: u32) -> u32 {
+        if let Some(&off) = self.consts32.get(&bits) {
+            return off;
+        }
+        while self.rdata.len() & 3 != 0 {
+            self.rdata.push(0);
+        }
+        let off = self.rdata.len() as u32;
+        self.rdata.extend_from_slice(&bits.to_le_bytes());
+        self.consts32.insert(bits, off);
+        off
+    }
+
+    fn intern_f32(&mut self, v: f32) -> u32 {
+        self.intern_f32_bits(v.to_bits())
+    }
+
     fn intern_str(&mut self, s: &str) -> u32 {
         if let Some(&off) = self.strings.get(s) {
             return off;
@@ -203,6 +238,7 @@ impl Asm {
         let off = self.rdata.len() as u32;
         self.rdata
             .extend_from_slice(&(s.len() as u64).to_le_bytes());
+        self.rdata.extend_from_slice(&(-1i64).to_le_bytes()); // immortal rc = -1
         self.rdata.extend_from_slice(s.as_bytes());
         self.strings.insert(s.to_owned(), off);
         off
@@ -541,6 +577,21 @@ impl Asm {
         self.text.push(0xFF);
         self.text.push(0xC8 | (r & 7));
     }
+    fn inc_m(&mut self, base: u8, disp: i32) {
+        self.emit_rex(true, 0, 0, base);
+        self.text.push(0xFF);
+        self.emit_modrm_mem(0, MemBase::Reg(base), disp);
+    }
+    fn dec_m(&mut self, base: u8, disp: i32) {
+        self.emit_rex(true, 0, 0, base);
+        self.text.push(0xFF);
+        self.emit_modrm_mem(1, MemBase::Reg(base), disp);
+    }
+    fn shl_r_cl(&mut self, r: u8) {
+        self.emit_rex(true, 0, 0, r);
+        self.text.push(0xD3);
+        self.text.push(0xE0 | (r & 7));
+    }
     fn neg_r32(&mut self, r: u8) {
         self.emit_rex(false, 0, 0, r);
         self.text.push(0xF7);
@@ -754,6 +805,140 @@ impl Asm {
         self.vbin_rr(0x58, 0, 0, 1, false);
     }
 
+    // --- FP32 (AVX2 + FMA3) instructions ---
+    fn vmovss_load(&mut self, dst: u8, mem: MemBase, disp: i32) {
+        self.vex_rm(1, false, false, 2, 0x10, dst, 0, mem, disp);
+    }
+    fn vmovss_store(&mut self, mem: MemBase, disp: i32, src: u8) {
+        self.vex_rm(1, false, false, 2, 0x11, src, 0, mem, disp);
+    }
+    fn vmovss_rip(&mut self, dst: u8, tgt: Target) {
+        self.vex_rip(1, false, false, 2, 0x10, dst, 0, tgt);
+    }
+    fn vmovups_load(&mut self, dst: u8, mem: MemBase, disp: i32) {
+        self.vex_rm(1, false, true, 0, 0x10, dst, 0, mem, disp);
+    }
+    fn vmovups_store(&mut self, mem: MemBase, disp: i32, src: u8) {
+        self.vex_rm(1, false, true, 0, 0x11, src, 0, mem, disp);
+    }
+    fn vbroadcastss_m(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex_rm(2, false, true, 1, 0x18, dst, 0, MemBase::Reg(base), disp);
+    }
+    fn vbroadcastss_rip(&mut self, dst: u8, tgt: Target) {
+        self.vex_rip(2, false, true, 1, 0x18, dst, 0, tgt);
+    }
+    fn vbroadcastss_x(&mut self, dst: u8, src_xmm: u8) {
+        self.vex_rr(2, false, true, 1, 0x18, dst, 0, src_xmm);
+    }
+    fn vcvtss2sd(&mut self, dst: u8, src: u8) {
+        self.vex_rr(1, false, false, 2, 0x5A, dst, dst, src);
+    }
+    fn vcvtsd2ss(&mut self, dst: u8, src: u8) {
+        self.vex_rr(1, false, false, 3, 0x5A, dst, dst, src);
+    }
+    fn vcvtps2pd(&mut self, dst_ymm: u8, src_xmm: u8) {
+        self.vex_rr(1, false, true, 0, 0x5A, dst_ymm, 0, src_xmm);
+    }
+    fn vmovd_r_x(&mut self, dst_gpr: u8, src_xmm: u8) {
+        self.vex_rr(1, false, false, 1, 0x7E, src_xmm, 0, dst_gpr);
+    }
+    fn vmovd_x_r(&mut self, dst_xmm: u8, src_gpr: u8) {
+        self.vex_rr(1, false, false, 1, 0x6E, dst_xmm, 0, src_gpr);
+    }
+    fn vxorps_rr(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 0, 0x57, dst, a, b);
+    }
+    fn vandps_rr(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 0, 0x54, dst, a, b);
+    }
+    fn vbinps_rr(&mut self, op: u8, dst: u8, a: u8, b: u8, l: bool) {
+        let pp = if l { 0 } else { 2 };
+        self.vex_rr(1, false, l, pp, op, dst, a, b);
+    }
+    fn vbinps_rm(&mut self, op: u8, dst: u8, a: u8, mem: MemBase, disp: i32, l: bool) {
+        let pp = if l { 0 } else { 2 };
+        self.vex_rm(1, false, l, pp, op, dst, a, mem, disp);
+    }
+    fn vsqrtps(&mut self, dst: u8, src: u8, l: bool) {
+        let pp = if l { 0 } else { 2 };
+        let vvvv = if l { 0 } else { dst };
+        self.vex_rr(1, false, l, pp, 0x51, dst, vvvv, src);
+    }
+    fn vfma213ps_rr(&mut self, op: FmaOp, a: u8, b: u8, c: u8, l: bool) {
+        let opcode = match (op, l) {
+            (FmaOp::Fmadd, true) => 0xA8,
+            (FmaOp::Fmadd, false) => 0xA9,
+            (FmaOp::Fmsub, true) => 0xAA,
+            (FmaOp::Fmsub, false) => 0xAB,
+        };
+        self.vex_rr(2, false, l, 1, opcode, a, b, c);
+    }
+    fn vfnmadd213ps_rr(&mut self, a: u8, b: u8, c: u8, l: bool) {
+        let opcode = if l { 0xAC } else { 0xAD };
+        self.vex_rr(2, false, l, 1, opcode, a, b, c);
+    }
+    fn vfnmadd231ps_rr(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        let opcode = if l { 0xBC } else { 0xBD };
+        self.vex_rr(2, false, l, 1, opcode, dst, a, b);
+    }
+    fn vfma231ps_rm(&mut self, dst: u8, a: u8, mem: MemBase, disp: i32, l: bool) {
+        let opcode = if l { 0xB8 } else { 0xB9 };
+        self.vex_rm(2, false, l, 1, opcode, dst, a, mem, disp);
+    }
+    fn vfma231ps_rr(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        let opcode = if l { 0xB8 } else { 0xB9 };
+        self.vex_rr(2, false, l, 1, opcode, dst, a, b);
+    }
+    fn vroundps(&mut self, dst: u8, src: u8, imm: u8) {
+        self.vex_rr(3, false, true, 1, 0x08, dst, 0, src);
+        self.text.push(imm);
+    }
+    fn vcmpps(&mut self, dst: u8, a: u8, b: u8, imm: u8) {
+        self.vex_rr(1, false, true, 0, 0xC2, dst, a, b);
+        self.text.push(imm);
+    }
+    fn vblendvps(&mut self, dst: u8, a: u8, b: u8, mask: u8) {
+        self.vex_rr(3, false, true, 1, 0x4A, dst, a, b);
+        self.text.push(mask << 4);
+    }
+    fn vcvttps2dq(&mut self, dst: u8, src: u8) {
+        self.vex_rr(1, false, true, 2, 0x5B, dst, 0, src);
+    }
+    fn vcvtdq2ps(&mut self, dst: u8, src: u8) {
+        self.vex_rr(1, false, true, 0, 0x5B, dst, 0, src);
+    }
+    fn vpaddd(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex_rr(1, false, true, 1, 0xFE, dst, a, b);
+    }
+    fn vpsubd(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex_rr(1, false, true, 1, 0xFA, dst, a, b);
+    }
+    fn vpslld(&mut self, dst: u8, src: u8, imm: u8) {
+        self.vex_rr(1, false, true, 1, 0x72, 6, dst, src);
+        self.text.push(imm);
+    }
+    fn vpsrld(&mut self, dst: u8, src: u8, imm: u8) {
+        self.vex_rr(1, false, true, 1, 0x72, 2, dst, src);
+        self.text.push(imm);
+    }
+    fn vpsrad(&mut self, dst: u8, src: u8, imm: u8) {
+        self.vex_rr(1, false, true, 1, 0x72, 4, dst, src);
+        self.text.push(imm);
+    }
+    fn hsum_ymm0_to_3_f32(&mut self) {
+        self.vbinps_rr(0x58, 0, 0, 1, true);
+        self.vbinps_rr(0x58, 2, 2, 3, true);
+        self.vbinps_rr(0x58, 0, 0, 2, true);
+        self.vextractf128(1, 0, 1);
+        self.vcvtps2pd(0, 0);
+        self.vcvtps2pd(1, 1);
+        self.vbin_rr(0x58, 0, 0, 1, true);
+        self.vextractf128(1, 0, 1);
+        self.vex_rr(1, false, false, 1, 0x58, 0, 0, 1);
+        self.vunpckhpd(1, 0, 0);
+        self.vbin_rr(0x58, 0, 0, 1, false);
+    }
+
     fn finish(mut self, data_size: u32) -> Result<Vec<u8>, String> {
         for (disp_off, next_ip, lbl_id) in self.fixups {
             let target = self.labels[lbl_id].ok_or("unbound label")?;
@@ -781,12 +966,24 @@ struct RtLabels {
     abort: Label,
     spin_ns: Label,
     alloc_vec: Label,
+    alloc_vec32: Label,
+    retain_str: Label,
+    release_str: Label,
+    retain_vec: Label,
+    release_vec: Label,
+    trace_tier: Label,
     sum: Label,
     sum_worker: Label,
+    sum32: Label,
+    sum32_worker: Label,
     dot: Label,
     dot_worker: Label,
+    dot32: Label,
+    dot32_worker: Label,
     matmul: Label,
     matmul_worker: Label,
+    matmul32: Label,
+    matmul32_worker: Label,
     print_str: Label,
     print_num: Label,
     str_concat: Label,
@@ -804,8 +1001,15 @@ struct RtLabels {
     sin_ymm: Label,
     cos_ymm: Label,
     sincos_ymm: Label,
+    exp_ymm_f32: Label,
+    log_ymm_f32: Label,
+    sin_ymm_f32: Label,
+    cos_ymm_f32: Label,
+    sincos_ymm_f32: Label,
     abs_mask: u32,
     neg_mask: u32,
+    abs_mask_f32: u32,
+    neg_mask_f32: u32,
     one: u32,
     c_10: u32,
     c_1e15: u32,
@@ -813,10 +1017,9 @@ struct RtLabels {
     c_1e12: u32,
     s_nan: u32,
     s_zero: u32,
-    // Math constants in .rdata
+    // Math constants in .rdata (FP64)
     c_half: u32,
     c_n_half: u32,
-    c_two: u32,
     c_qnan: u32,
     c_pinf: u32,
     c_ninf: u32,
@@ -838,12 +1041,45 @@ struct RtLabels {
     c_pio2_1: u32,
     c_pio2_2: u32,
     c_pio2_3: u32,
+    // Math constants in .rdata (FP32)
+    f32_one: u32,
+    f32_half: u32,
+    f32_two: u32,
+    f32_qnan: u32,
+    f32_pinf: u32,
+    f32_ninf: u32,
+    f32_inv_ln2: u32,
+    f32_ln2_hi: u32,
+    f32_ln2_lo: u32,
+    f32_exp_ovf: u32,
+    f32_exp_udf: u32,
+    f32_i127: u32,
+    f32_i1: u32,
+    f32_min_pos: u32,
+    f32_two24: u32,
+    f32_mant_mask: u32,
+    f32_sqrt2: u32,
+    f32_n24: u32,
+    f32_inv_pio2: u32,
+    f32_pio2_1: u32,
+    f32_pio2_2: u32,
+    f32_pio2_3: u32,
     s_nvcuda: u32,
     s_cu_names: [u32; 13],
     s_ptx_src: u32,
     s_k_dot: u32,
     s_k_sum: u32,
     s_k_matmul: u32,
+    s_k_dot32: u32,
+    s_k_sum32: u32,
+    s_k_matmul32: u32,
+    t_gpu_fp64: u32,
+    t_gpu_fp32: u32,
+    t_gpu_wmma: u32,
+    t_mt_fp64: u32,
+    t_mt_fp32: u32,
+    t_st_fp64: u32,
+    t_st_fp32: u32,
 }
 
 struct DeferredVecWorker {
@@ -855,6 +1091,7 @@ struct DeferredVecWorker {
 
 struct Compiler<'a> {
     prog: &'a TypedProgram,
+    opts: CompileOptions,
     a: Asm,
     rt: RtLabels,
     fn_labels: Vec<Label>,
@@ -865,10 +1102,10 @@ struct Compiler<'a> {
     var_base_off: i32,
     extra_loop_base: i32,
     eval_base: i32,
-    call_arg_base: i32,
     vec_plan_base: i32,
     xmm_map: Vec<(VarId, u8)>,
     gpr_loop_map: Vec<(VarId, u8)>,
+    scopes: Vec<Vec<VarId>>,
     fn_epilogue: Option<Label>,
 }
 
@@ -942,7 +1179,7 @@ impl<'a> Compiler<'a> {
         self.xmm_map.clear();
         self.gpr_loop_map.clear();
 
-        let max_eval = stmts.iter().map(stmt_eval_depth).max().unwrap_or(1).max(4);
+        let max_eval = stmts.iter().map(stmt_eval_depth).max().unwrap_or(1).max(4) + 6;
         let max_loops = stmts.iter().map(stmt_loop_depth).max().unwrap_or(0).max(1);
         let max_call_args = stmts.iter().map(stmt_max_call_args).max().unwrap_or(0).max(6);
         let (max_vec_accesses, max_scalars, max_vec_depth) =
@@ -967,8 +1204,6 @@ impl<'a> Compiler<'a> {
         cur_off -= extra_loop_bytes;
         self.eval_base = cur_off;
         cur_off -= eval_bytes;
-        self.call_arg_base = cur_off;
-        cur_off -= call_arg_bytes;
         self.vec_plan_base = cur_off;
 
         let locals =
@@ -1005,11 +1240,23 @@ impl<'a> Compiler<'a> {
             }
         }
 
+        self.scopes.clear();
+        self.scopes.push(Vec::new());
+        let mut let_vars = std::collections::HashSet::new();
+        collect_let_vars(stmts, &mut let_vars);
+
         if is_main {
             self.a.mov_ri32(RCX, 0xFFFF_FFF5_u32);
             self.a.call_iat(Import::GetStdHandle);
             self.a.lea_rip(RDX, Target::Data(DATA_STDOUT));
             self.a.mov_mr(RDX, 0, RAX);
+
+            if self.opts.trace_tier {
+                self.a.mov_ri32(RCX, 0xFFFF_FFF4_u32); // STD_ERROR_HANDLE = -12
+                self.a.call_iat(Import::GetStdHandle);
+                self.a.lea_rip(RDX, Target::Data(DATA_STDERR));
+                self.a.mov_mr(RDX, 0, RAX);
+            }
 
             self.a.lea_rip(RCX, Target::Data(DATA_QPF));
             self.a.call_iat(Import::QueryPerformanceFrequency);
@@ -1017,14 +1264,22 @@ impl<'a> Compiler<'a> {
             self.a.lea_rip(RCX, Target::Data(DATA_START_QPC));
             self.a.call_iat(Import::QueryPerformanceCounter);
 
+            for v in vars {
+                if v.ty.is_managed() && !let_vars.contains(&v.id) {
+                    self.scopes[0].push(v.id);
+                }
+            }
+
             self.fn_epilogue = None;
             for stmt in stmts {
                 self.emit_stmt(stmt, 0);
             }
+            self.emit_release_top_scope(true);
+            self.scopes.pop();
             self.a.xor_r32(RCX);
             self.a.call_iat(Import::ExitProcess);
         } else if let Some(f) = fn_opt {
-            // Store incoming Win64 params into local stack slots.
+            // Store incoming Win64 params into local stack slots (and retain managed params).
             for (i, &pid) in f.params.iter().enumerate() {
                 let pty = vars[pid.0 as usize].ty;
                 let off = self.slot_off(pid);
@@ -1040,6 +1295,19 @@ impl<'a> Compiler<'a> {
                     self.a.mov_mr(RBP, off, RAX);
                 }
             }
+            for &pid in &f.params {
+                let pty = vars[pid.0 as usize].ty;
+                if pty.is_managed() {
+                    self.a.mov_rm(RCX, RBP, self.slot_off(pid));
+                    self.emit_retain_rcx(pty);
+                    self.scopes[0].push(pid);
+                }
+            }
+            for v in vars {
+                if v.ty.is_managed() && !let_vars.contains(&v.id) && !self.scopes[0].contains(&v.id) {
+                    self.scopes[0].push(v.id);
+                }
+            }
             // Calibrated slow delay for non-math fn (touching Str or Print).
             if fn_touches_non_math(f) {
                 self.a.mov_ri32(RCX, NS_NONMATH_FN);
@@ -1051,6 +1319,8 @@ impl<'a> Compiler<'a> {
             for stmt in stmts {
                 self.emit_stmt(stmt, 0);
             }
+            self.emit_release_top_scope(true);
+            self.scopes.pop();
             self.a.bind(epi);
             for i in 0..10u8 {
                 self.a
@@ -1065,10 +1335,116 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn emit_retain_rcx(&mut self, ty: Type) {
+        if ty == Type::Str {
+            self.a.call_lbl(self.rt.retain_str);
+        } else if ty.is_vec() {
+            self.a.call_lbl(self.rt.retain_vec);
+        }
+    }
+
+    fn emit_release_rcx(&mut self, ty: Type) {
+        if ty == Type::Str {
+            self.a.call_lbl(self.rt.release_str);
+        } else if ty.is_vec() {
+            self.a.call_lbl(self.rt.release_vec);
+        }
+    }
+
+    fn emit_release_vars(&mut self, vars: &[VarId], zero_slots: bool) {
+        for &vid in vars.iter().rev() {
+            let ty = self.cur_vars[vid.0 as usize].ty;
+            if ty.is_managed() {
+                let off = self.slot_off(vid);
+                self.a.mov_rm(RCX, RBP, off);
+                if zero_slots {
+                    self.a.xor_r32(RAX);
+                    self.a.mov_mr(RBP, off, RAX);
+                }
+                self.emit_release_rcx(ty);
+            }
+        }
+    }
+
+    fn emit_release_top_scope(&mut self, zero_slots: bool) {
+        if let Some(top) = self.scopes.last().cloned() {
+            self.emit_release_vars(&top, zero_slots);
+        }
+    }
+
+    fn emit_release_all_scopes(&mut self) {
+        let all: Vec<VarId> = self
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev().copied())
+            .collect();
+        for vid in all {
+            let ty = self.cur_vars[vid.0 as usize].ty;
+            if ty.is_managed() {
+                let off = self.slot_off(vid);
+                self.a.mov_rm(RCX, RBP, off);
+                self.emit_release_rcx(ty);
+            }
+        }
+    }
+
+    fn emit_trace_1d(&mut self, tag_rdata: u32, len_reg: u8) {
+        if !self.opts.trace_tier {
+            return;
+        }
+        if len_reg != RDX {
+            self.a.mov_rr(RDX, len_reg);
+        }
+        self.a.lea_rip(RCX, Target::Rdata(tag_rdata));
+        self.a.mov_ri64(R8, (-1i64) as u64);
+        self.a.xor_r32(R9);
+        self.a.call_lbl(self.rt.trace_tier);
+    }
+
+    fn emit_trace_mm(&mut self, tag_rdata: u32, m_reg: u8, k_reg: u8, n_reg: u8) {
+        if !self.opts.trace_tier {
+            return;
+        }
+        self.a.mov_rr(RDX, m_reg);
+        self.a.mov_rr(R8, k_reg);
+        self.a.mov_rr(R9, n_reg);
+        self.a.lea_rip(RCX, Target::Rdata(tag_rdata));
+        self.a.call_lbl(self.rt.trace_tier);
+    }
+
     fn emit_stmt(&mut self, stmt: &TypedStmt, loop_depth: usize) {
         match stmt {
+            TypedStmt::Let { var, value } => {
+                let ty = self.cur_vars[var.0 as usize].ty;
+                if ty == Type::Num {
+                    if let Some(reg) = self.xmm_reg_for(*var) {
+                        self.eval_num(value, 0, 0);
+                        if reg != 0 {
+                            self.a.vmovapd_rr(reg, 0, false);
+                        }
+                    } else {
+                        self.eval_num(value, 0, 0);
+                        self.a
+                            .vmovsd_store(MemBase::Reg(RBP), self.slot_off(*var), 0);
+                    }
+                } else {
+                    let already = self.scopes.iter().any(|sc| sc.contains(var));
+                    if !already {
+                        if let Some(top) = self.scopes.last_mut() {
+                            top.push(*var);
+                        }
+                    }
+                    self.eval_ptr(value, 0);
+                    let off = self.slot_off(*var);
+                    self.a.mov_rm(RCX, RBP, off);
+                    self.a.mov_mr(RBP, off, RAX);
+                    self.emit_release_rcx(ty);
+                }
+            }
             TypedStmt::Assign { var, value } => {
-                if self.cur_vars[var.0 as usize].ty == Type::Num {
+                let ty = self.cur_vars[var.0 as usize].ty;
+                if ty == Type::Num {
                     if let Some(reg) = self.xmm_reg_for(*var) {
                         self.eval_num(value, 0, 0);
                         if reg != 0 {
@@ -1081,10 +1457,14 @@ impl<'a> Compiler<'a> {
                     }
                 } else {
                     self.eval_ptr(value, 0);
-                    self.a.mov_mr(RBP, self.slot_off(*var), RAX);
+                    let off = self.slot_off(*var);
+                    self.a.mov_rm(RCX, RBP, off);
+                    self.a.mov_mr(RBP, off, RAX);
+                    self.emit_release_rcx(ty);
                 }
             }
             TypedStmt::IndexAssign { vec, index, value } => {
+                let is_f32 = self.cur_vars[vec.0 as usize].ty == Type::Vec32;
                 self.eval_num(value, 0, 0);
                 let spill = self.eval_off(0);
                 self.a.vmovsd_store(MemBase::Reg(RBP), spill, 0);
@@ -1111,15 +1491,28 @@ impl<'a> Compiler<'a> {
 
                 self.a.mov_rm(RCX, RCX, VEC_HOST_PTR);
                 self.a.vmovsd_load(0, MemBase::Reg(RBP), spill);
-                self.a.vmovsd_store(
-                    MemBase::Sib {
-                        base: RCX,
-                        idx: RDX,
-                        scale: 3,
-                    },
-                    0,
-                    0,
-                );
+                if is_f32 {
+                    self.a.vcvtsd2ss(0, 0);
+                    self.a.vmovss_store(
+                        MemBase::Sib {
+                            base: RCX,
+                            idx: RDX,
+                            scale: 2,
+                        },
+                        0,
+                        0,
+                    );
+                } else {
+                    self.a.vmovsd_store(
+                        MemBase::Sib {
+                            base: RCX,
+                            idx: RDX,
+                            scale: 3,
+                        },
+                        0,
+                        0,
+                    );
+                }
             }
             TypedStmt::For {
                 var,
@@ -1153,9 +1546,12 @@ impl<'a> Compiler<'a> {
 
                 let lbl_head = self.a.new_label();
                 self.a.bind(lbl_head);
+                self.scopes.push(Vec::new());
                 for s in body {
                     self.emit_stmt(s, loop_depth + 1);
                 }
+                self.emit_release_top_scope(true);
+                self.scopes.pop();
 
                 if let Some(r) = reg_opt {
                     self.a.inc_r(r);
@@ -1180,9 +1576,12 @@ impl<'a> Compiler<'a> {
                 self.a.bind(lbl_head);
                 self.eval_num(cond, 0, 0);
                 self.emit_branch_if_falsy(0, lbl_done);
+                self.scopes.push(Vec::new());
                 for s in body {
                     self.emit_stmt(s, loop_depth);
                 }
+                self.emit_release_top_scope(true);
+                self.scopes.pop();
                 self.a.jmp(lbl_head);
                 self.a.bind(lbl_done);
                 self.unpin_loop_scalars(newly_pinned);
@@ -1196,15 +1595,23 @@ impl<'a> Compiler<'a> {
                 let lbl_else = self.a.new_label();
                 let lbl_end = self.a.new_label();
                 self.emit_branch_if_falsy(0, lbl_else);
+                self.scopes.push(Vec::new());
                 for s in then_body {
                     self.emit_stmt(s, loop_depth);
                 }
+                self.emit_release_top_scope(true);
+                self.scopes.pop();
                 if !else_body.is_empty() {
                     self.a.jmp(lbl_end);
                 }
                 self.a.bind(lbl_else);
-                for s in else_body {
-                    self.emit_stmt(s, loop_depth);
+                if !else_body.is_empty() {
+                    self.scopes.push(Vec::new());
+                    for s in else_body {
+                        self.emit_stmt(s, loop_depth);
+                    }
+                    self.emit_release_top_scope(true);
+                    self.scopes.pop();
                 }
                 self.a.bind(lbl_end);
             }
@@ -1212,22 +1619,40 @@ impl<'a> Compiler<'a> {
                 if let Some(e) = opt {
                     if e.ty == Type::Num {
                         self.eval_num(e, 0, 0);
+                        let sp = self.eval_off(0);
+                        self.a.vmovsd_store(MemBase::Reg(RBP), sp, 0);
+                        self.emit_release_all_scopes();
+                        self.a.vmovsd_load(0, MemBase::Reg(RBP), sp);
                     } else {
                         self.eval_ptr(e, 0);
+                        let sp = self.eval_off(0);
+                        self.a.mov_mr(RBP, sp, RAX);
+                        self.emit_release_all_scopes();
+                        self.a.mov_rm(RAX, RBP, sp);
                     }
+                } else {
+                    self.emit_release_all_scopes();
                 }
                 if let Some(epi) = self.fn_epilogue {
                     self.a.jmp(epi);
                 }
             }
             TypedStmt::VoidCall { func, args } => {
-                self.emit_fn_call(*func, args, 0);
+                self.emit_fn_call(*func, args, 0, None);
             }
             TypedStmt::Print(e) => {
                 if e.ty == Type::Str {
-                    self.eval_ptr(e, 0);
+                    let owned = self.eval_ptr_borrow(e, 0);
+                    let sp = self.eval_off(0);
+                    if owned {
+                        self.a.mov_mr(RBP, sp, RAX);
+                    }
                     self.a.mov_rr(RCX, RAX);
                     self.a.call_lbl(self.rt.print_str);
+                    if owned {
+                        self.a.mov_rm(RCX, RBP, sp);
+                        self.emit_release_rcx(Type::Str);
+                    }
                 } else {
                     self.eval_num(e, 0, 0);
                     self.a.call_lbl(self.rt.print_num);
@@ -1238,6 +1663,8 @@ impl<'a> Compiler<'a> {
                     self.eval_num(e, 0, 0);
                 } else {
                     self.eval_ptr(e, 0);
+                    self.a.mov_rr(RCX, RAX);
+                    self.emit_release_rcx(e.ty);
                 }
             }
             TypedStmt::VecLoop(plan) => {
@@ -1246,20 +1673,30 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn emit_fn_call(&mut self, func: FnId, args: &[TypedExpr], spill_depth: usize) {
-        // Evaluate args into spill slots first so nested calls never clobber arg regs.
+    fn emit_fn_call(
+        &mut self,
+        func: FnId,
+        args: &[TypedExpr],
+        spill_depth: usize,
+        ret_ty: Option<Type>,
+    ) {
+        let mut owned_args: Vec<(i32, Type)> = Vec::new();
+        // Evaluate args into spill slots indexed by spill_depth so nested calls never clobber outer args.
         for (i, arg) in args.iter().enumerate() {
-            let slot = self.call_arg_base - (i as i32) * 8;
+            let slot = self.eval_off(spill_depth + i);
             if arg.ty == Type::Num {
-                self.eval_num(arg, 0, spill_depth);
+                self.eval_num(arg, 0, spill_depth + i + 1);
                 self.a.vmovsd_store(MemBase::Reg(RBP), slot, 0);
             } else {
-                self.eval_ptr(arg, spill_depth);
+                let owned = self.eval_ptr_borrow(arg, spill_depth + i + 1);
                 self.a.mov_mr(RBP, slot, RAX);
+                if owned {
+                    owned_args.push((slot, arg.ty));
+                }
             }
         }
         for (i, arg) in args.iter().enumerate() {
-            let slot = self.call_arg_base - (i as i32) * 8;
+            let slot = self.eval_off(spill_depth + i);
             if i < 4 {
                 if arg.ty == Type::Num {
                     self.a.vmovsd_load(i as u8, MemBase::Reg(RBP), slot);
@@ -1273,6 +1710,24 @@ impl<'a> Compiler<'a> {
         }
         let lbl = self.fn_labels[func.0 as usize];
         self.a.call_lbl(lbl);
+
+        if !owned_args.is_empty() {
+            let r_spill = self.eval_off(spill_depth + args.len());
+            match ret_ty {
+                Some(Type::Num) => self.a.vmovsd_store(MemBase::Reg(RBP), r_spill, 0),
+                Some(_) => self.a.mov_mr(RBP, r_spill, RAX),
+                None => {}
+            }
+            for (slot, ty) in owned_args {
+                self.a.mov_rm(RCX, RBP, slot);
+                self.emit_release_rcx(ty);
+            }
+            match ret_ty {
+                Some(Type::Num) => self.a.vmovsd_load(0, MemBase::Reg(RBP), r_spill),
+                Some(_) => self.a.mov_rm(RAX, RBP, r_spill),
+                None => {}
+            }
+        }
     }
 
     fn emit_branch_if_falsy(&mut self, xmm: u8, target: Label) {
@@ -1336,9 +1791,18 @@ impl<'a> Compiler<'a> {
             args,
         } = &e.kind
         {
-            if args.len() == 1 && args[0].ty == Type::Vec {
-                self.eval_ptr(&args[0], spill_depth);
-                self.a.mov_rm(RAX, RAX, VEC_LEN);
+            if args.len() == 1 && args[0].ty.is_vec() {
+                let owned = self.eval_ptr_borrow(&args[0], spill_depth);
+                let sp = self.eval_off(spill_depth);
+                if owned {
+                    self.a.mov_rr(RCX, RAX);
+                    self.a.mov_rm(RAX, RAX, VEC_LEN);
+                    self.a.mov_mr(RBP, sp, RAX);
+                    self.emit_release_rcx(args[0].ty);
+                    self.a.mov_rm(RAX, RBP, sp);
+                } else {
+                    self.a.mov_rm(RAX, RAX, VEC_LEN);
+                }
                 return;
             }
         }
@@ -1359,6 +1823,27 @@ impl<'a> Compiler<'a> {
         self.a.vcvttsd2si(RAX, tmp_xmm);
     }
 
+    /// Evaluates a managed pointer expression as a borrowed reference (no retain on Var/Str).
+    /// Returns `true` if the result is a fresh owned temp that the caller must release.
+    fn eval_ptr_borrow(&mut self, e: &TypedExpr, spill_depth: usize) -> bool {
+        match &e.kind {
+            TypedExprKind::Str(s) => {
+                let off = self.a.intern_str(s);
+                self.a.lea_rip(RAX, Target::Rdata(off));
+                false
+            }
+            TypedExprKind::Var(id) => {
+                self.a.mov_rm(RAX, RBP, self.slot_off(*id));
+                false
+            }
+            _ => {
+                self.eval_ptr(e, spill_depth);
+                true
+            }
+        }
+    }
+
+    /// Evaluates a managed pointer expression returning an OWNED (+1 rc) pointer in RAX.
     fn eval_ptr(&mut self, e: &TypedExpr, spill_depth: usize) {
         match &e.kind {
             TypedExprKind::Str(s) => {
@@ -1366,10 +1851,12 @@ impl<'a> Compiler<'a> {
                 self.a.lea_rip(RAX, Target::Rdata(off));
             }
             TypedExprKind::Var(id) => {
-                self.a.mov_rm(RAX, RBP, self.slot_off(*id));
+                self.a.mov_rm(RCX, RBP, self.slot_off(*id));
+                self.emit_retain_rcx(e.ty);
+                self.a.mov_rr(RAX, RCX);
             }
             TypedExprKind::Builtin {
-                op: Builtin::Vec,
+                op: op @ (Builtin::Vec | Builtin::Vec32),
                 args,
             } => {
                 self.eval_i64(&args[0], 0, spill_depth);
@@ -1381,10 +1868,14 @@ impl<'a> Compiler<'a> {
                     self.a.vxorpd_rr(0, 0, 0, false);
                 }
                 self.a.mov_rm(RCX, RBP, len_spill);
-                self.a.call_lbl(self.rt.alloc_vec);
+                if *op == Builtin::Vec32 {
+                    self.a.call_lbl(self.rt.alloc_vec32);
+                } else {
+                    self.a.call_lbl(self.rt.alloc_vec);
+                }
             }
             TypedExprKind::Builtin {
-                op: Builtin::Matmul,
+                op: op @ (Builtin::Matmul | Builtin::Matmul32),
                 args,
             } => {
                 // args = [a, b, m, k, n]
@@ -1392,9 +1883,9 @@ impl<'a> Compiler<'a> {
                 let sb = self.eval_off(spill_depth + 1);
                 let sm = self.eval_off(spill_depth + 2);
                 let sk = self.eval_off(spill_depth + 3);
-                self.eval_ptr(&args[0], spill_depth);
+                let own_a = self.eval_ptr_borrow(&args[0], spill_depth);
                 self.a.mov_mr(RBP, sa, RAX);
-                self.eval_ptr(&args[1], spill_depth + 1);
+                let own_b = self.eval_ptr_borrow(&args[1], spill_depth + 1);
                 self.a.mov_mr(RBP, sb, RAX);
                 self.eval_i64(&args[2], 0, spill_depth + 2);
                 self.a.mov_mr(RBP, sm, RAX);
@@ -1406,23 +1897,57 @@ impl<'a> Compiler<'a> {
                 self.a.mov_rm(RDX, RBP, sb);
                 self.a.mov_rm(R8, RBP, sm);
                 self.a.mov_rm(R9, RBP, sk);
-                self.a.call_lbl(self.rt.matmul);
+                if *op == Builtin::Matmul32 {
+                    self.a.call_lbl(self.rt.matmul32);
+                } else {
+                    self.a.call_lbl(self.rt.matmul);
+                }
+                if own_a || own_b {
+                    let sr = self.eval_off(spill_depth + 2);
+                    self.a.mov_mr(RBP, sr, RAX);
+                    if own_a {
+                        self.a.mov_rm(RCX, RBP, sa);
+                        self.emit_release_rcx(args[0].ty);
+                    }
+                    if own_b {
+                        self.a.mov_rm(RCX, RBP, sb);
+                        self.emit_release_rcx(args[1].ty);
+                    }
+                    self.a.mov_rm(RAX, RBP, sr);
+                }
             }
             TypedExprKind::Binary {
                 op: BinOp::Add,
                 lhs,
                 rhs,
             } => {
-                self.eval_ptr(lhs, spill_depth);
-                let s = self.eval_off(spill_depth);
-                self.a.mov_mr(RBP, s, RAX);
-                self.eval_ptr(rhs, spill_depth + 1);
+                let own_l = self.eval_ptr_borrow(lhs, spill_depth);
+                let sl = self.eval_off(spill_depth);
+                self.a.mov_mr(RBP, sl, RAX);
+                let own_r = self.eval_ptr_borrow(rhs, spill_depth + 1);
+                let sr = self.eval_off(spill_depth + 1);
+                if own_r {
+                    self.a.mov_mr(RBP, sr, RAX);
+                }
                 self.a.mov_rr(RDX, RAX);
-                self.a.mov_rm(RCX, RBP, s);
+                self.a.mov_rm(RCX, RBP, sl);
                 self.a.call_lbl(self.rt.str_concat);
+                if own_l || own_r {
+                    let sres = self.eval_off(spill_depth + 2);
+                    self.a.mov_mr(RBP, sres, RAX);
+                    if own_l {
+                        self.a.mov_rm(RCX, RBP, sl);
+                        self.emit_release_rcx(Type::Str);
+                    }
+                    if own_r {
+                        self.a.mov_rm(RCX, RBP, sr);
+                        self.emit_release_rcx(Type::Str);
+                    }
+                    self.a.mov_rm(RAX, RBP, sres);
+                }
             }
             TypedExprKind::Call { func, args } => {
-                self.emit_fn_call(*func, args, spill_depth);
+                self.emit_fn_call(*func, args, spill_depth, Some(e.ty));
             }
             _ => unreachable!("non-ptr expression in eval_ptr"),
         }
@@ -1457,15 +1982,22 @@ impl<'a> Compiler<'a> {
                 }
             }
             TypedExprKind::Index { target, index } => {
+                let is_f32 = target.ty == Type::Vec32;
                 self.eval_i64(index, dst, spill_depth);
-                if let TypedExprKind::Var(id) = target.kind {
+                let owned_tgt = if let TypedExprKind::Var(id) = target.kind {
                     self.a.mov_rm(RCX, RBP, self.slot_off(id));
+                    false
                 } else {
                     let idx_spill = self.eval_off(spill_depth);
                     self.a.mov_mr(RBP, idx_spill, RAX);
-                    self.eval_ptr(target, spill_depth + 1);
+                    let owned = self.eval_ptr_borrow(target, spill_depth + 1);
                     self.a.mov_rr(RCX, RAX);
                     self.a.mov_rm(RAX, RBP, idx_spill);
+                    owned
+                };
+                let tgt_spill = self.eval_off(spill_depth + 1);
+                if owned_tgt {
+                    self.a.mov_mr(RBP, tgt_spill, RCX);
                 }
                 let lbl_ok = self.a.new_label();
                 self.a.cmp_mi32(RCX, VEC_STATE, STATE_DEV_DIRTY);
@@ -1479,15 +2011,35 @@ impl<'a> Compiler<'a> {
                 self.a.cmp_rm(RAX, RCX, VEC_LEN);
                 self.a.jcc(Cc::Ae, self.rt.abort);
                 self.a.mov_rm(RCX, RCX, VEC_HOST_PTR);
-                self.a.vmovsd_load(
-                    dst,
-                    MemBase::Sib {
-                        base: RCX,
-                        idx: RAX,
-                        scale: 3,
-                    },
-                    0,
-                );
+                if is_f32 {
+                    self.a.vmovss_load(
+                        dst,
+                        MemBase::Sib {
+                            base: RCX,
+                            idx: RAX,
+                            scale: 2,
+                        },
+                        0,
+                    );
+                    self.a.vcvtss2sd(dst, dst);
+                } else {
+                    self.a.vmovsd_load(
+                        dst,
+                        MemBase::Sib {
+                            base: RCX,
+                            idx: RAX,
+                            scale: 3,
+                        },
+                        0,
+                    );
+                }
+                if owned_tgt {
+                    let sres = self.eval_off(spill_depth);
+                    self.a.vmovsd_store(MemBase::Reg(RBP), sres, dst);
+                    self.a.mov_rm(RCX, RBP, tgt_spill);
+                    self.emit_release_rcx(target.ty);
+                    self.a.vmovsd_load(dst, MemBase::Reg(RBP), sres);
+                }
             }
             TypedExprKind::Unary {
                 op: UnOp::Neg,
@@ -1500,18 +2052,34 @@ impl<'a> Compiler<'a> {
             }
             TypedExprKind::Binary { op, lhs, rhs } => {
                 if lhs.ty == Type::Str {
-                    self.eval_ptr(lhs, spill_depth);
-                    let s = self.eval_off(spill_depth);
-                    self.a.mov_mr(RBP, s, RAX);
-                    self.eval_ptr(rhs, spill_depth + 1);
+                    let own_l = self.eval_ptr_borrow(lhs, spill_depth);
+                    let sl = self.eval_off(spill_depth);
+                    self.a.mov_mr(RBP, sl, RAX);
+                    let own_r = self.eval_ptr_borrow(rhs, spill_depth + 1);
+                    let sr = self.eval_off(spill_depth + 1);
+                    if own_r {
+                        self.a.mov_mr(RBP, sr, RAX);
+                    }
                     self.a.mov_rr(RDX, RAX);
-                    self.a.mov_rm(RCX, RBP, s);
+                    self.a.mov_rm(RCX, RBP, sl);
                     self.a.call_lbl(self.rt.str_eq);
                     if *op == BinOp::Ne {
                         self.a.vmovsd_rip(1, Target::Rdata(self.rt.one));
                         self.a.vbin_rr(0x5C, 0, 1, 0, false);
                     }
-                    if dst != 0 {
+                    if own_l || own_r {
+                        let sres = self.eval_off(spill_depth + 2);
+                        self.a.vmovsd_store(MemBase::Reg(RBP), sres, 0);
+                        if own_l {
+                            self.a.mov_rm(RCX, RBP, sl);
+                            self.emit_release_rcx(Type::Str);
+                        }
+                        if own_r {
+                            self.a.mov_rm(RCX, RBP, sr);
+                            self.emit_release_rcx(Type::Str);
+                        }
+                        self.a.vmovsd_load(dst, MemBase::Reg(RBP), sres);
+                    } else if dst != 0 {
                         self.a.vmovapd_rr(dst, 0, false);
                     }
                     return;
@@ -1578,36 +2146,89 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Builtin::Len => {
-                    if args[0].ty == Type::Vec {
-                        self.eval_ptr(&args[0], spill_depth);
-                        self.a.mov_rm(RAX, RAX, VEC_LEN);
+                    if args[0].ty.is_vec() {
+                        let own = self.eval_ptr_borrow(&args[0], spill_depth);
+                        if own {
+                            self.a.mov_rr(RCX, RAX);
+                            self.a.mov_rm(RAX, RAX, VEC_LEN);
+                            let s = self.eval_off(spill_depth);
+                            self.a.mov_mr(RBP, s, RAX);
+                            self.emit_release_rcx(args[0].ty);
+                            self.a.mov_rm(RAX, RBP, s);
+                        } else {
+                            self.a.mov_rm(RAX, RAX, VEC_LEN);
+                        }
                         self.a.vcvtsi2sd(dst, RAX);
                     } else {
-                        self.eval_ptr(&args[0], spill_depth);
+                        let own = self.eval_ptr_borrow(&args[0], spill_depth);
+                        let sp = self.eval_off(spill_depth);
+                        if own {
+                            self.a.mov_mr(RBP, sp, RAX);
+                        }
                         self.a.mov_rr(RCX, RAX);
                         self.a.call_lbl(self.rt.len_str);
-                        if dst != 0 {
+                        if own {
+                            let sres = self.eval_off(spill_depth + 1);
+                            self.a.vmovsd_store(MemBase::Reg(RBP), sres, 0);
+                            self.a.mov_rm(RCX, RBP, sp);
+                            self.emit_release_rcx(Type::Str);
+                            self.a.vmovsd_load(dst, MemBase::Reg(RBP), sres);
+                        } else if dst != 0 {
                             self.a.vmovapd_rr(dst, 0, false);
                         }
                     }
                 }
                 Builtin::Sum => {
-                    self.eval_ptr(&args[0], spill_depth);
+                    let own = self.eval_ptr_borrow(&args[0], spill_depth);
+                    let sp = self.eval_off(spill_depth);
+                    if own {
+                        self.a.mov_mr(RBP, sp, RAX);
+                    }
                     self.a.mov_rr(RCX, RAX);
-                    self.a.call_lbl(self.rt.sum);
-                    if dst != 0 {
+                    if args[0].ty == Type::Vec32 {
+                        self.a.call_lbl(self.rt.sum32);
+                    } else {
+                        self.a.call_lbl(self.rt.sum);
+                    }
+                    if own {
+                        let sres = self.eval_off(spill_depth + 1);
+                        self.a.vmovsd_store(MemBase::Reg(RBP), sres, 0);
+                        self.a.mov_rm(RCX, RBP, sp);
+                        self.emit_release_rcx(args[0].ty);
+                        self.a.vmovsd_load(dst, MemBase::Reg(RBP), sres);
+                    } else if dst != 0 {
                         self.a.vmovapd_rr(dst, 0, false);
                     }
                 }
                 Builtin::Dot => {
-                    self.eval_ptr(&args[0], spill_depth);
-                    let s = self.eval_off(spill_depth);
-                    self.a.mov_mr(RBP, s, RAX);
-                    self.eval_ptr(&args[1], spill_depth + 1);
+                    let own_a = self.eval_ptr_borrow(&args[0], spill_depth);
+                    let sa = self.eval_off(spill_depth);
+                    self.a.mov_mr(RBP, sa, RAX);
+                    let own_b = self.eval_ptr_borrow(&args[1], spill_depth + 1);
+                    let sb = self.eval_off(spill_depth + 1);
+                    if own_b {
+                        self.a.mov_mr(RBP, sb, RAX);
+                    }
                     self.a.mov_rr(RDX, RAX);
-                    self.a.mov_rm(RCX, RBP, s);
-                    self.a.call_lbl(self.rt.dot);
-                    if dst != 0 {
+                    self.a.mov_rm(RCX, RBP, sa);
+                    if args[0].ty == Type::Vec32 {
+                        self.a.call_lbl(self.rt.dot32);
+                    } else {
+                        self.a.call_lbl(self.rt.dot);
+                    }
+                    if own_a || own_b {
+                        let sres = self.eval_off(spill_depth + 2);
+                        self.a.vmovsd_store(MemBase::Reg(RBP), sres, 0);
+                        if own_a {
+                            self.a.mov_rm(RCX, RBP, sa);
+                            self.emit_release_rcx(args[0].ty);
+                        }
+                        if own_b {
+                            self.a.mov_rm(RCX, RBP, sb);
+                            self.emit_release_rcx(args[1].ty);
+                        }
+                        self.a.vmovsd_load(dst, MemBase::Reg(RBP), sres);
+                    } else if dst != 0 {
                         self.a.vmovapd_rr(dst, 0, false);
                     }
                 }
@@ -1636,13 +2257,17 @@ impl<'a> Compiler<'a> {
                 Builtin::Fma => {
                     self.eval_fma(FmaOp::Fmadd, &args[0], &args[1], &args[2], dst, spill_depth);
                 }
-                Builtin::Vec | Builtin::Matmul | Builtin::Print => unreachable!(),
+                Builtin::Vec
+                | Builtin::Vec32
+                | Builtin::Matmul
+                | Builtin::Matmul32
+                | Builtin::Print => unreachable!(),
             },
             TypedExprKind::Fma { op, a, b, c } => {
                 self.eval_fma(*op, a, b, c, dst, spill_depth);
             }
             TypedExprKind::Call { func, args } => {
-                self.emit_fn_call(*func, args, spill_depth);
+                self.emit_fn_call(*func, args, spill_depth, Some(Type::Num));
                 if dst != 0 {
                     self.a.vmovapd_rr(dst, 0, false);
                 }
@@ -1818,7 +2443,7 @@ impl<'a> Compiler<'a> {
         self.a.jcc(Cc::L, lbl_cpu_path);
         for acc in &plan.accesses {
             self.a.mov_rm(RCX, RBP, self.slot_off(acc.vec));
-            self.a.mov_rm(RAX, RCX, VEC_STATE);
+            self.a.mov_rm32(RAX, RCX, VEC_STATE);
             self.a.cmp_ri(RAX, STATE_DEV_DIRTY);
             self.a.jcc(Cc::E, lbl_try_gpu);
             self.a.cmp_ri(RAX, STATE_SYNCED);
@@ -1831,6 +2456,15 @@ impl<'a> Compiler<'a> {
         self.a.call_lbl(self.rt.cuda_init);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, lbl_cpu_path);
+        let elem_shift: u8 = if plan.is_f32 { 2 } else { 3 };
+        self.emit_trace_1d(
+            if plan.is_f32 {
+                self.rt.t_gpu_fp32
+            } else {
+                self.rt.t_gpu_fp64
+            },
+            RBX,
+        );
 
         // Ensure device buffers for all accesses (with partial-slice HtoD safety for dst!).
         for (i, acc) in plan.accesses.iter().enumerate() {
@@ -1853,11 +2487,11 @@ impl<'a> Compiler<'a> {
                 self.a.mov_ri32(RDX, 1); // need_htod = 1
             }
             self.a.call_lbl(self.rt.vec_ensure_dev);
-            // Adjust dev_ptr + eff_off * 8 into kp_vals[1 + i]
+            // Adjust dev_ptr + eff_off * elem_bytes into kp_vals[1 + i]
             self.a.mov_rm(RCX, RBP, self.slot_off(acc.vec));
             self.a.mov_rm(RAX, RCX, VEC_DEV_PTR);
             self.a.mov_rm(RDX, RBP, off_base - (i as i32) * 8);
-            self.a.shl_ri(RDX, 3);
+            self.a.shl_ri(RDX, elem_shift);
             self.a.add_rr(RAX, RDX);
             self.a
                 .mov_mr(RBP, kp_vals_base - ((1 + i) as i32) * 8, RAX);
@@ -1972,7 +2606,7 @@ impl<'a> Compiler<'a> {
 
             self.a.mov_rm(RAX, RCX, VEC_HOST_PTR);
             self.a.mov_rm(RDX, RBP, off_base - (i as i32) * 8);
-            self.a.shl_ri(RDX, 3);
+            self.a.shl_ri(RDX, elem_shift);
             self.a.add_rr(RAX, RDX);
             self.a.mov_mr(RBP, ctx_base - ((1 + i) as i32) * 8, RAX);
         }
@@ -1984,6 +2618,14 @@ impl<'a> Compiler<'a> {
         self.a.jcc(Cc::Ge, lbl_mt);
 
         // ST: call worker(0, 1, &ctx)
+        self.emit_trace_1d(
+            if plan.is_f32 {
+                self.rt.t_st_fp32
+            } else {
+                self.rt.t_st_fp64
+            },
+            RBX,
+        );
         self.a.xor_r32(RCX);
         self.a.mov_ri32(RDX, 1);
         self.a.lea_rm(R8, RBP, ctx_base);
@@ -1998,6 +2640,14 @@ impl<'a> Compiler<'a> {
 
         // MT: pool_run(worker_lbl, &ctx)
         self.a.bind(lbl_mt);
+        self.emit_trace_1d(
+            if plan.is_f32 {
+                self.rt.t_mt_fp32
+            } else {
+                self.rt.t_mt_fp64
+            },
+            RBX,
+        );
         self.a.lea_lbl(RCX, worker_lbl);
         self.a.lea_rm(RDX, RBP, ctx_base);
         self.a.call_lbl(self.rt.pool_run);
@@ -2020,7 +2670,7 @@ impl<'a> Compiler<'a> {
             // If dst was SYNCED or DEV_DIRTY, mark HOST_DIRTY (3).
             self.a.mov_rm(RCX, RBP, self.slot_off(plan.accesses[0].vec));
             let lbl_keep = self.a.new_label();
-            self.a.mov_rm(RAX, RCX, VEC_STATE);
+            self.a.mov_rm32(RAX, RCX, VEC_STATE);
             self.a.test_rr(RAX, RAX);
             self.a.jcc(Cc::E, lbl_keep);
             self.a.mov_mi32(RCX, VEC_STATE, STATE_HOST_DIRTY);
@@ -2079,6 +2729,12 @@ impl<'a> Compiler<'a> {
         self.a.test_rr(RCX, RCX);
         self.a.jcc(Cc::Le, lbl_empty);
 
+        let is_f32 = w.plan.is_f32;
+        let elem_shift: u8 = if is_f32 { 2 } else { 3 };
+        let elem_bytes: i32 = if is_f32 { 4 } else { 8 };
+        let lane_w: i32 = if is_f32 { 8 } else { 4 };
+        let unroll_w: i32 = lane_w * 4;
+
         let scalar_base = -(64 + 8);
         let extra_vec_base = scalar_base - (n_sc as i32) * 8;
         let spill_ymm_base = extra_vec_base - (extra_vec_slots as i32) * 8 - 32;
@@ -2087,19 +2743,30 @@ impl<'a> Compiler<'a> {
         for i in 0..n_sc {
             self.a
                 .vmovsd_load(0, MemBase::Reg(R12), -((1 + n_acc + i) as i32) * 8);
-            self.a
-                .vmovsd_store(MemBase::Reg(RBP), scalar_base - (i as i32) * 8, 0);
+            if is_f32 {
+                self.a.vcvtsd2ss(0, 0);
+                self.a
+                    .vmovss_store(MemBase::Reg(RBP), scalar_base - (i as i32) * 8, 0);
+            } else {
+                self.a
+                    .vmovsd_store(MemBase::Reg(RBP), scalar_base - (i as i32) * 8, 0);
+            }
         }
         if w.cached_scalars > 0 {
             for i in 0..w.cached_scalars {
-                self.a
-                    .vbroadcastsd_m(12 + i as u8, RBP, scalar_base - (i as i32) * 8);
+                if is_f32 {
+                    self.a
+                        .vbroadcastss_m(12 + i as u8, RBP, scalar_base - (i as i32) * 8);
+                } else {
+                    self.a
+                        .vbroadcastsd_m(12 + i as u8, RBP, scalar_base - (i as i32) * 8);
+                }
             }
         }
         let reg_limit: u8 = if w.cached_scalars > 0 { 12 } else { 16 };
 
-        // Load and advance vector pointers by start_i * 8
-        self.a.shl_ri(RBX, 3);
+        // Load and advance vector pointers by start_i * elem_bytes
+        self.a.shl_ri(RBX, elem_shift);
         for i in 0..n_acc {
             self.a
                 .mov_rm(RAX, R12, -((1 + i) as i32) * 8);
@@ -2119,13 +2786,14 @@ impl<'a> Compiler<'a> {
 
         match &w.plan.kind {
             VecLoopKind::Elementwise { expr } => {
-                self.a.cmp_ri(RCX, 16);
+                self.a.cmp_ri(RCX, unroll_w);
                 self.a.jcc(Cc::B, lbl_tail4);
                 let lbl_l16 = self.a.new_label();
                 self.a.bind(lbl_l16);
                 for k in 0..4i32 {
                     self.eval_vec_expr(
                         expr,
+                        is_f32,
                         true,
                         k * 32,
                         0,
@@ -2136,20 +2804,21 @@ impl<'a> Compiler<'a> {
                         spill_ymm_base,
                         0,
                     );
-                    self.store_vec_elem0(true, k * 32, 0);
+                    self.store_vec_elem0(is_f32, true, k * 32, 0);
                 }
                 self.step_vec_ptrs(n_acc, 128, extra_vec_base);
-                self.a.sub_ri(RCX, 16);
-                self.a.cmp_ri(RCX, 16);
+                self.a.sub_ri(RCX, unroll_w);
+                self.a.cmp_ri(RCX, unroll_w);
                 self.a.jcc(Cc::Ae, lbl_l16);
 
                 self.a.bind(lbl_tail4);
-                self.a.cmp_ri(RCX, 4);
+                self.a.cmp_ri(RCX, lane_w);
                 self.a.jcc(Cc::B, lbl_tail1);
                 let lbl_l4 = self.a.new_label();
                 self.a.bind(lbl_l4);
                 self.eval_vec_expr(
                     expr,
+                    is_f32,
                     true,
                     0,
                     0,
@@ -2160,10 +2829,10 @@ impl<'a> Compiler<'a> {
                     spill_ymm_base,
                     0,
                 );
-                self.store_vec_elem0(true, 0, 0);
+                self.store_vec_elem0(is_f32, true, 0, 0);
                 self.step_vec_ptrs(n_acc, 32, extra_vec_base);
-                self.a.sub_ri(RCX, 4);
-                self.a.cmp_ri(RCX, 4);
+                self.a.sub_ri(RCX, lane_w);
+                self.a.cmp_ri(RCX, lane_w);
                 self.a.jcc(Cc::Ae, lbl_l4);
 
                 self.a.bind(lbl_tail1);
@@ -2173,6 +2842,7 @@ impl<'a> Compiler<'a> {
                 self.a.bind(lbl_l1);
                 self.eval_vec_expr(
                     expr,
+                    is_f32,
                     false,
                     0,
                     0,
@@ -2183,8 +2853,8 @@ impl<'a> Compiler<'a> {
                     spill_ymm_base,
                     0,
                 );
-                self.store_vec_elem0(false, 0, 0);
-                self.step_vec_ptrs(n_acc, 8, extra_vec_base);
+                self.store_vec_elem0(is_f32, false, 0, 0);
+                self.step_vec_ptrs(n_acc, elem_bytes, extra_vec_base);
                 self.a.dec_r(RCX);
                 self.a.jcc(Cc::Ne, lbl_l1);
             }
@@ -2194,13 +2864,14 @@ impl<'a> Compiler<'a> {
                 self.a.vxorpd_rr(2, 2, 2, true);
                 self.a.vxorpd_rr(3, 3, 3, true);
 
-                self.a.cmp_ri(RCX, 16);
+                self.a.cmp_ri(RCX, unroll_w);
                 self.a.jcc(Cc::B, lbl_tail4);
                 let lbl_l16 = self.a.new_label();
                 self.a.bind(lbl_l16);
                 for k in 0..4u8 {
                     self.accum_vec_term(
                         term,
+                        is_f32,
                         true,
                         (k as i32) * 32,
                         k,
@@ -2214,18 +2885,19 @@ impl<'a> Compiler<'a> {
                     );
                 }
                 self.step_vec_ptrs(n_acc, 128, extra_vec_base);
-                self.a.sub_ri(RCX, 16);
-                self.a.cmp_ri(RCX, 16);
+                self.a.sub_ri(RCX, unroll_w);
+                self.a.cmp_ri(RCX, unroll_w);
                 self.a.jcc(Cc::Ae, lbl_l16);
 
                 self.a.bind(lbl_tail4);
                 let lbl_hsum = self.a.new_label();
-                self.a.cmp_ri(RCX, 4);
+                self.a.cmp_ri(RCX, lane_w);
                 self.a.jcc(Cc::B, lbl_hsum);
                 let lbl_l4 = self.a.new_label();
                 self.a.bind(lbl_l4);
                 self.accum_vec_term(
                     term,
+                    is_f32,
                     true,
                     0,
                     0,
@@ -2238,12 +2910,16 @@ impl<'a> Compiler<'a> {
                     w.has_trig,
                 );
                 self.step_vec_ptrs(n_acc, 32, extra_vec_base);
-                self.a.sub_ri(RCX, 4);
-                self.a.cmp_ri(RCX, 4);
+                self.a.sub_ri(RCX, lane_w);
+                self.a.cmp_ri(RCX, lane_w);
                 self.a.jcc(Cc::Ae, lbl_l4);
 
                 self.a.bind(lbl_hsum);
-                self.a.hsum_ymm0_to_3();
+                if is_f32 {
+                    self.a.hsum_ymm0_to_3_f32();
+                } else {
+                    self.a.hsum_ymm0_to_3();
+                }
 
                 self.a.bind(lbl_tail1);
                 self.a.test_rr(RCX, RCX);
@@ -2253,6 +2929,7 @@ impl<'a> Compiler<'a> {
                 self.a.bind(lbl_l1);
                 self.accum_vec_term(
                     term,
+                    is_f32,
                     false,
                     0,
                     0,
@@ -2264,7 +2941,7 @@ impl<'a> Compiler<'a> {
                     spill_ymm_base,
                     w.has_trig,
                 );
-                self.step_vec_ptrs(n_acc, 8, extra_vec_base);
+                self.step_vec_ptrs(n_acc, elem_bytes, extra_vec_base);
                 self.a.dec_r(RCX);
                 self.a.jcc(Cc::Ne, lbl_l1);
 
@@ -2304,6 +2981,7 @@ impl<'a> Compiler<'a> {
     fn load_vec_elem(
         &mut self,
         vec_idx: usize,
+        is_f32: bool,
         l: bool,
         disp: i32,
         dst_reg: u8,
@@ -2316,16 +2994,28 @@ impl<'a> Compiler<'a> {
                 .mov_rm(RAX, RBP, extra_vec_base - ((vec_idx - 6) as i32) * 8);
             RAX
         };
-        if l {
+        if is_f32 {
+            if l {
+                self.a.vmovups_load(dst_reg, MemBase::Reg(base), disp);
+            } else {
+                self.a.vmovss_load(dst_reg, MemBase::Reg(base), disp);
+            }
+        } else if l {
             self.a.vmovupd_load(dst_reg, MemBase::Reg(base), disp);
         } else {
             self.a.vmovsd_load(dst_reg, MemBase::Reg(base), disp);
         }
     }
 
-    fn store_vec_elem0(&mut self, l: bool, disp: i32, src_reg: u8) {
+    fn store_vec_elem0(&mut self, is_f32: bool, l: bool, disp: i32, src_reg: u8) {
         let base = VEC_PTR_REGS[0];
-        if l {
+        if is_f32 {
+            if l {
+                self.a.vmovups_store(MemBase::Reg(base), disp, src_reg);
+            } else {
+                self.a.vmovss_store(MemBase::Reg(base), disp, src_reg);
+            }
+        } else if l {
             self.a.vmovupd_store(MemBase::Reg(base), disp, src_reg);
         } else {
             self.a.vmovsd_store(MemBase::Reg(base), disp, src_reg);
@@ -2347,6 +3037,7 @@ impl<'a> Compiler<'a> {
     fn accum_vec_term(
         &mut self,
         term: &VecExpr,
+        is_f32: bool,
         l: bool,
         disp: i32,
         acc_reg: u8,
@@ -2359,6 +3050,25 @@ impl<'a> Compiler<'a> {
         has_trig: bool,
     ) {
         let _ = has_trig;
+        // For f32 scalar tail, acc_reg (xmm0) is already f64 after hsum_ymm0_to_3_f32!
+        if is_f32 && !l {
+            self.eval_vec_expr(
+                term,
+                true,
+                false,
+                disp,
+                base_reg,
+                reg_limit,
+                cached_scalars,
+                scalar_base,
+                extra_vec_base,
+                spill_ymm_base,
+                0,
+            );
+            self.a.vcvtss2sd(base_reg, base_reg);
+            self.a.vbin_rr(0x58, acc_reg, acc_reg, base_reg, false);
+            return;
+        }
         match term {
             VecExpr::Binary {
                 op: BinOp::Mul,
@@ -2367,6 +3077,7 @@ impl<'a> Compiler<'a> {
             } => {
                 self.eval_vec_expr(
                     lhs,
+                    is_f32,
                     l,
                     disp,
                     base_reg,
@@ -2379,18 +3090,29 @@ impl<'a> Compiler<'a> {
                 );
                 if let VecExpr::VecElem(vidx) = **rhs {
                     if vidx < VEC_PTR_REGS.len() {
-                        self.a.vfma231_rm(
-                            acc_reg,
-                            base_reg,
-                            MemBase::Reg(VEC_PTR_REGS[vidx]),
-                            disp,
-                            l,
-                        );
+                        if is_f32 {
+                            self.a.vfma231ps_rm(
+                                acc_reg,
+                                base_reg,
+                                MemBase::Reg(VEC_PTR_REGS[vidx]),
+                                disp,
+                                l,
+                            );
+                        } else {
+                            self.a.vfma231_rm(
+                                acc_reg,
+                                base_reg,
+                                MemBase::Reg(VEC_PTR_REGS[vidx]),
+                                disp,
+                                l,
+                            );
+                        }
                         return;
                     }
                 }
                 self.eval_vec_expr(
                     rhs,
+                    is_f32,
                     l,
                     disp,
                     base_reg + 1,
@@ -2401,21 +3123,37 @@ impl<'a> Compiler<'a> {
                     spill_ymm_base,
                     0,
                 );
-                self.a.vfma231_rr(acc_reg, base_reg, base_reg + 1, l);
+                if is_f32 {
+                    self.a.vfma231ps_rr(acc_reg, base_reg, base_reg + 1, l);
+                } else {
+                    self.a.vfma231_rr(acc_reg, base_reg, base_reg + 1, l);
+                }
             }
             VecExpr::VecElem(vidx) if *vidx < VEC_PTR_REGS.len() => {
-                self.a.vbin_rm(
-                    0x58,
-                    acc_reg,
-                    acc_reg,
-                    MemBase::Reg(VEC_PTR_REGS[*vidx]),
-                    disp,
-                    l,
-                );
+                if is_f32 {
+                    self.a.vbinps_rm(
+                        0x58,
+                        acc_reg,
+                        acc_reg,
+                        MemBase::Reg(VEC_PTR_REGS[*vidx]),
+                        disp,
+                        l,
+                    );
+                } else {
+                    self.a.vbin_rm(
+                        0x58,
+                        acc_reg,
+                        acc_reg,
+                        MemBase::Reg(VEC_PTR_REGS[*vidx]),
+                        disp,
+                        l,
+                    );
+                }
             }
             _ => {
                 self.eval_vec_expr(
                     term,
+                    is_f32,
                     l,
                     disp,
                     base_reg,
@@ -2426,7 +3164,11 @@ impl<'a> Compiler<'a> {
                     spill_ymm_base,
                     0,
                 );
-                self.a.vbin_rr(0x58, acc_reg, acc_reg, base_reg, l);
+                if is_f32 {
+                    self.a.vbinps_rr(0x58, acc_reg, acc_reg, base_reg, l);
+                } else {
+                    self.a.vbin_rr(0x58, acc_reg, acc_reg, base_reg, l);
+                }
             }
         }
     }
@@ -2435,6 +3177,7 @@ impl<'a> Compiler<'a> {
     fn eval_vec_expr(
         &mut self,
         expr: &VecExpr,
+        is_f32: bool,
         l: bool,
         disp: i32,
         dst: u8,
@@ -2448,7 +3191,19 @@ impl<'a> Compiler<'a> {
         let avail_limit = reg_limit - 2;
         match expr {
             VecExpr::Const(c) => {
-                if c.to_bits() == 0 {
+                if is_f32 {
+                    let f = *c as f32;
+                    if f.to_bits() == 0 {
+                        self.a.vxorps_rr(dst, dst, dst, l);
+                    } else {
+                        let off = self.a.intern_f32(f);
+                        if l {
+                            self.a.vbroadcastss_rip(dst, Target::Rdata(off));
+                        } else {
+                            self.a.vmovss_rip(dst, Target::Rdata(off));
+                        }
+                    }
+                } else if c.to_bits() == 0 {
                     self.a.vxorpd_rr(dst, dst, dst, l);
                 } else {
                     let off = self.a.intern_f64(*c);
@@ -2460,7 +3215,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             VecExpr::VecElem(idx) => {
-                self.load_vec_elem(*idx, l, disp, dst, extra_vec_base);
+                self.load_vec_elem(*idx, is_f32, l, disp, dst, extra_vec_base);
             }
             VecExpr::Scalar(idx) => {
                 if *idx < cached_scalars {
@@ -2468,7 +3223,13 @@ impl<'a> Compiler<'a> {
                     self.a.vmovapd_rr(dst, src, l);
                 } else {
                     let off = scalar_base - (*idx as i32) * 8;
-                    if l {
+                    if is_f32 {
+                        if l {
+                            self.a.vbroadcastss_m(dst, RBP, off);
+                        } else {
+                            self.a.vmovss_load(dst, MemBase::Reg(RBP), off);
+                        }
+                    } else if l {
                         self.a.vbroadcastsd_m(dst, RBP, off);
                     } else {
                         self.a.vmovsd_load(dst, MemBase::Reg(RBP), off);
@@ -2478,6 +3239,7 @@ impl<'a> Compiler<'a> {
             VecExpr::Unary { op: UnOp::Neg, expr } => {
                 self.eval_vec_expr(
                     expr,
+                    is_f32,
                     l,
                     disp,
                     dst,
@@ -2489,18 +3251,30 @@ impl<'a> Compiler<'a> {
                     spill_depth,
                 );
                 let tmp = reg_limit - 1;
-                if l {
-                    self.a
-                        .vbroadcastsd_rip(tmp, Target::Rdata(self.rt.neg_mask));
+                if is_f32 {
+                    if l {
+                        self.a
+                            .vbroadcastss_rip(tmp, Target::Rdata(self.rt.neg_mask_f32));
+                    } else {
+                        self.a
+                            .vmovss_rip(tmp, Target::Rdata(self.rt.neg_mask_f32));
+                    }
+                    self.a.vxorps_rr(dst, dst, tmp, l);
                 } else {
-                    self.a.vmovsd_rip(tmp, Target::Rdata(self.rt.neg_mask));
+                    if l {
+                        self.a
+                            .vbroadcastsd_rip(tmp, Target::Rdata(self.rt.neg_mask));
+                    } else {
+                        self.a.vmovsd_rip(tmp, Target::Rdata(self.rt.neg_mask));
+                    }
+                    self.a.vxorpd_rr(dst, dst, tmp, l);
                 }
-                self.a.vxorpd_rr(dst, dst, tmp, l);
             }
             VecExpr::Builtin { op, args } => match op {
                 VecBuiltin::Sqrt => {
                     self.eval_vec_expr(
                         &args[0],
+                        is_f32,
                         l,
                         disp,
                         dst,
@@ -2511,11 +3285,16 @@ impl<'a> Compiler<'a> {
                         spill_ymm_base,
                         spill_depth,
                     );
-                    self.a.vsqrt(dst, dst, l);
+                    if is_f32 {
+                        self.a.vsqrtps(dst, dst, l);
+                    } else {
+                        self.a.vsqrt(dst, dst, l);
+                    }
                 }
                 VecBuiltin::Abs => {
                     self.eval_vec_expr(
                         &args[0],
+                        is_f32,
                         l,
                         disp,
                         dst,
@@ -2527,13 +3306,24 @@ impl<'a> Compiler<'a> {
                         spill_depth,
                     );
                     let tmp = reg_limit - 1;
-                    if l {
-                        self.a
-                            .vbroadcastsd_rip(tmp, Target::Rdata(self.rt.abs_mask));
+                    if is_f32 {
+                        if l {
+                            self.a
+                                .vbroadcastss_rip(tmp, Target::Rdata(self.rt.abs_mask_f32));
+                        } else {
+                            self.a
+                                .vmovss_rip(tmp, Target::Rdata(self.rt.abs_mask_f32));
+                        }
+                        self.a.vandps_rr(dst, dst, tmp, l);
                     } else {
-                        self.a.vmovsd_rip(tmp, Target::Rdata(self.rt.abs_mask));
+                        if l {
+                            self.a
+                                .vbroadcastsd_rip(tmp, Target::Rdata(self.rt.abs_mask));
+                        } else {
+                            self.a.vmovsd_rip(tmp, Target::Rdata(self.rt.abs_mask));
+                        }
+                        self.a.vandpd_rr(dst, dst, tmp, l);
                     }
-                    self.a.vandpd_rr(dst, dst, tmp, l);
                 }
                 VecBuiltin::Min | VecBuiltin::Max => {
                     let opcode = if *op == VecBuiltin::Min { 0x5D } else { 0x5F };
@@ -2541,6 +3331,7 @@ impl<'a> Compiler<'a> {
                         opcode,
                         &args[0],
                         &args[1],
+                        is_f32,
                         l,
                         disp,
                         dst,
@@ -2554,9 +3345,9 @@ impl<'a> Compiler<'a> {
                     );
                 }
                 VecBuiltin::Sin | VecBuiltin::Cos | VecBuiltin::Exp | VecBuiltin::Log => {
-                    // Save live ymm[0..dst] and volatile ymm[1..6] around helper call (also RCX!).
                     self.eval_vec_expr(
                         &args[0],
+                        is_f32,
                         l,
                         disp,
                         dst,
@@ -2572,17 +3363,22 @@ impl<'a> Compiler<'a> {
                         self.a
                             .vmovupd_store(MemBase::Reg(RBP), live_save_base - (r as i32) * 32, r);
                     }
-                    if dst != 0 {
+                    if is_f32 && !l {
+                        self.a.vbroadcastss_x(0, dst);
+                    } else if dst != 0 {
                         self.a.vmovapd_rr(0, dst, true);
                     }
-                    // Save RCX (element counter) in RBX? No, save RCX in spill!
                     let rcx_off = live_save_base - 16 * 32;
                     self.a.mov_mr(RBP, rcx_off, RCX);
-                    let helper = match op {
-                        VecBuiltin::Sin => self.rt.sin_ymm,
-                        VecBuiltin::Cos => self.rt.cos_ymm,
-                        VecBuiltin::Exp => self.rt.exp_ymm,
-                        VecBuiltin::Log => self.rt.log_ymm,
+                    let helper = match (op, is_f32) {
+                        (VecBuiltin::Sin, false) => self.rt.sin_ymm,
+                        (VecBuiltin::Cos, false) => self.rt.cos_ymm,
+                        (VecBuiltin::Exp, false) => self.rt.exp_ymm,
+                        (VecBuiltin::Log, false) => self.rt.log_ymm,
+                        (VecBuiltin::Sin, true) => self.rt.sin_ymm_f32,
+                        (VecBuiltin::Cos, true) => self.rt.cos_ymm_f32,
+                        (VecBuiltin::Exp, true) => self.rt.exp_ymm_f32,
+                        (VecBuiltin::Log, true) => self.rt.log_ymm_f32,
                         _ => unreachable!(),
                     };
                     self.a.call_lbl(helper);
@@ -2608,6 +3404,7 @@ impl<'a> Compiler<'a> {
                     opcode,
                     lhs,
                     rhs,
+                    is_f32,
                     l,
                     disp,
                     dst,
@@ -2623,6 +3420,7 @@ impl<'a> Compiler<'a> {
             VecExpr::Fma { op, a, b, c } => {
                 self.eval_vec_expr(
                     a,
+                    is_f32,
                     l,
                     disp,
                     dst,
@@ -2636,6 +3434,7 @@ impl<'a> Compiler<'a> {
                 if dst + 2 < avail_limit {
                     self.eval_vec_expr(
                         b,
+                        is_f32,
                         l,
                         disp,
                         dst + 1,
@@ -2648,6 +3447,7 @@ impl<'a> Compiler<'a> {
                     );
                     self.eval_vec_expr(
                         c,
+                        is_f32,
                         l,
                         disp,
                         dst + 2,
@@ -2658,13 +3458,18 @@ impl<'a> Compiler<'a> {
                         spill_ymm_base,
                         spill_depth,
                     );
-                    self.a.vfma213_rr(*op, dst, dst + 1, dst + 2, l);
+                    if is_f32 {
+                        self.a.vfma213ps_rr(*op, dst, dst + 1, dst + 2, l);
+                    } else {
+                        self.a.vfma213_rr(*op, dst, dst + 1, dst + 2, l);
+                    }
                 } else {
                     let s1 = spill_ymm_base - (spill_depth as i32) * 32;
                     let s2 = s1 - 32;
                     self.save_ymm(dst, s1, l);
                     self.eval_vec_expr(
                         b,
+                        is_f32,
                         l,
                         disp,
                         dst,
@@ -2678,6 +3483,7 @@ impl<'a> Compiler<'a> {
                     self.save_ymm(dst, s2, l);
                     self.eval_vec_expr(
                         c,
+                        is_f32,
                         l,
                         disp,
                         dst,
@@ -2692,7 +3498,11 @@ impl<'a> Compiler<'a> {
                     let t2 = reg_limit - 1;
                     self.restore_ymm(t1, s1, l);
                     self.restore_ymm(t2, s2, l);
-                    self.a.vfma213_rr(*op, t1, t2, dst, l);
+                    if is_f32 {
+                        self.a.vfma213ps_rr(*op, t1, t2, dst, l);
+                    } else {
+                        self.a.vfma213_rr(*op, t1, t2, dst, l);
+                    }
                     self.a.vmovapd_rr(dst, t1, l);
                 }
             }
@@ -2705,6 +3515,7 @@ impl<'a> Compiler<'a> {
         opcode: u8,
         lhs: &VecExpr,
         rhs: &VecExpr,
+        is_f32: bool,
         l: bool,
         disp: i32,
         dst: u8,
@@ -2718,6 +3529,7 @@ impl<'a> Compiler<'a> {
     ) {
         self.eval_vec_expr(
             lhs,
+            is_f32,
             l,
             disp,
             dst,
@@ -2730,14 +3542,32 @@ impl<'a> Compiler<'a> {
         );
         if let VecExpr::VecElem(vidx) = *rhs {
             if vidx < VEC_PTR_REGS.len() {
-                self.a
-                    .vbin_rm(opcode, dst, dst, MemBase::Reg(VEC_PTR_REGS[vidx]), disp, l);
+                if is_f32 {
+                    self.a.vbinps_rm(
+                        opcode,
+                        dst,
+                        dst,
+                        MemBase::Reg(VEC_PTR_REGS[vidx]),
+                        disp,
+                        l,
+                    );
+                } else {
+                    self.a.vbin_rm(
+                        opcode,
+                        dst,
+                        dst,
+                        MemBase::Reg(VEC_PTR_REGS[vidx]),
+                        disp,
+                        l,
+                    );
+                }
                 return;
             }
         }
         if dst + 1 < avail_limit {
             self.eval_vec_expr(
                 rhs,
+                is_f32,
                 l,
                 disp,
                 dst + 1,
@@ -2748,12 +3578,17 @@ impl<'a> Compiler<'a> {
                 spill_ymm_base,
                 spill_depth,
             );
-            self.a.vbin_rr(opcode, dst, dst, dst + 1, l);
+            if is_f32 {
+                self.a.vbinps_rr(opcode, dst, dst, dst + 1, l);
+            } else {
+                self.a.vbin_rr(opcode, dst, dst, dst + 1, l);
+            }
         } else {
             let s = spill_ymm_base - (spill_depth as i32) * 32;
             self.save_ymm(dst, s, l);
             self.eval_vec_expr(
                 rhs,
+                is_f32,
                 l,
                 disp,
                 dst,
@@ -2766,7 +3601,11 @@ impl<'a> Compiler<'a> {
             );
             let tmp = reg_limit - 1;
             self.restore_ymm(tmp, s, l);
-            self.a.vbin_rr(opcode, dst, tmp, dst, l);
+            if is_f32 {
+                self.a.vbinps_rr(opcode, dst, tmp, dst, l);
+            } else {
+                self.a.vbin_rr(opcode, dst, tmp, dst, l);
+            }
         }
     }
 
@@ -2786,12 +3625,403 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    // --- Runtime Helpers (Trig, Thread Pool, CUDA, Vec, Str, Print) ---
+    // --- Runtime Helpers (Trig, RC/Trace, Thread Pool, CUDA, Vec, Str, Print) ---
     fn emit_runtime_helpers(&mut self) {
         self.emit_trig_helpers();
+        self.emit_trig_f32_helpers();
+        self.emit_rc_and_trace_helpers();
         self.emit_pool_and_cuda_helpers();
         self.emit_vec_and_math_helpers();
         self.emit_nonmath_helpers();
+    }
+
+    fn emit_trig_f32_helpers(&mut self) {
+        // 1. __rt_exp_ymm_f32(ymm0) -> ymm0 (8x f32, preserves all GPRs and ymm6..15)
+        self.a.bind(self.rt.exp_ymm_f32);
+        self.a.push(RBP);
+        self.a.mov_rr(RBP, RSP);
+        self.a.and_ri(RSP, -32);
+        self.a.sub_ri(RSP, 128);
+        self.a.vmovups_store(MemBase::Reg(RSP), 0, 0);
+        self.a.vbroadcastss_rip(1, Target::Rdata(self.rt.f32_inv_ln2));
+        self.a.vbinps_rr(0x59, 1, 0, 1, true);
+        self.a.vroundps(1, 1, 0);
+        self.a.vmovups_store(MemBase::Reg(RSP), 32, 1);
+
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_ln2_hi));
+        self.a.vmovups_load(3, MemBase::Reg(RSP), 0);
+        self.a.vfnmadd213ps_rr(2, 1, 3, true);
+        self.a.vbroadcastss_rip(3, Target::Rdata(self.rt.f32_ln2_lo));
+        self.a.vfnmadd231ps_rr(2, 1, 3, true); // r
+
+        let exp_coeffs: [f32; 7] = [
+            1.0 / 720.0,
+            1.0 / 120.0,
+            1.0 / 24.0,
+            1.0 / 6.0,
+            0.5,
+            1.0,
+            1.0,
+        ];
+        let c0 = self.a.intern_f32(exp_coeffs[0]);
+        self.a.vbroadcastss_rip(0, Target::Rdata(c0));
+        for &c in &exp_coeffs[1..] {
+            let off = self.a.intern_f32(c);
+            self.a.vbroadcastss_rip(3, Target::Rdata(off));
+            self.a.vfma213ps_rr(FmaOp::Fmadd, 0, 2, 3, true);
+        }
+
+        // Scale by 2^k = 2^kh * 2^kr
+        self.a.vmovups_load(1, MemBase::Reg(RSP), 32);
+        self.a.vcvttps2dq(1, 1);
+        self.a.vpsrad(2, 1, 1);
+        self.a.vpsubd(3, 1, 2);
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_i127));
+        self.a.vpaddd(2, 2, 4);
+        self.a.vpslld(2, 2, 23);
+        self.a.vpaddd(3, 3, 4);
+        self.a.vpslld(3, 3, 23);
+        self.a.vbinps_rr(0x59, 0, 0, 2, true);
+        self.a.vbinps_rr(0x59, 0, 0, 3, true);
+
+        // Overflow / underflow / NaN
+        self.a.vmovups_load(1, MemBase::Reg(RSP), 0);
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_exp_ovf));
+        self.a.vcmpps(3, 1, 2, 14);
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_pinf));
+        self.a.vblendvps(0, 0, 4, 3);
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_exp_udf));
+        self.a.vcmpps(3, 1, 2, 1);
+        self.a.vxorps_rr(4, 4, 4, true);
+        self.a.vblendvps(0, 0, 4, 3);
+        self.a.vcmpps(3, 1, 1, 3);
+        self.a.vblendvps(0, 0, 1, 3);
+
+        self.a.mov_rr(RSP, RBP);
+        self.a.pop(RBP);
+        self.a.ret();
+
+        // 2. __rt_log_ymm_f32(ymm0) -> ymm0 (8x f32, preserves all GPRs and ymm6..15)
+        self.a.bind(self.rt.log_ymm_f32);
+        self.a.push(RBP);
+        self.a.mov_rr(RBP, RSP);
+        self.a.and_ri(RSP, -32);
+        self.a.sub_ri(RSP, 128);
+        self.a.vmovups_store(MemBase::Reg(RSP), 0, 0);
+
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_min_pos));
+        self.a.vcmpps(3, 0, 2, 1); // x < min_pos
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_two24));
+        self.a.vbinps_rr(0x59, 4, 0, 4, true);
+        self.a.vblendvps(0, 0, 4, 3);
+        self.a.vxorps_rr(4, 4, 4, true);
+        self.a.vbroadcastss_rip(5, Target::Rdata(self.rt.f32_n24));
+        self.a.vblendvps(4, 4, 5, 3);
+        self.a.vmovups_store(MemBase::Reg(RSP), 64, 4); // bias_f
+
+        self.a.vpsrld(1, 0, 23);
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_i127));
+        self.a.vpsubd(1, 1, 2);
+        self.a.vcvtdq2ps(1, 1);
+        self.a.vbinps_rm(0x58, 1, 1, MemBase::Reg(RSP), 64, true);
+
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_mant_mask));
+        self.a.vpand(0, 0, 2, true);
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_one));
+        self.a.vpor(0, 0, 2, true); // m in [1, 2)
+
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_sqrt2));
+        self.a.vcmpps(3, 0, 2, 13); // m >= sqrt2
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_half));
+        self.a.vbinps_rr(0x59, 4, 0, 4, true);
+        self.a.vblendvps(0, 0, 4, 3);
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_one));
+        self.a.vbinps_rr(0x58, 4, 1, 4, true);
+        self.a.vblendvps(1, 1, 4, 3);
+        self.a.vmovups_store(MemBase::Reg(RSP), 32, 1); // kf
+
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_one));
+        self.a.vbinps_rr(0x5C, 3, 0, 2, true); // m - 1
+        self.a.vbinps_rr(0x58, 4, 0, 2, true); // m + 1
+        self.a.vbinps_rr(0x5E, 1, 3, 4, true); // u
+        self.a.vbinps_rr(0x59, 2, 1, 1, true); // w = u^2
+
+        let log_coeffs: [f32; 5] = [1.0 / 9.0, 1.0 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0];
+        let lc0 = self.a.intern_f32(log_coeffs[0]);
+        self.a.vbroadcastss_rip(0, Target::Rdata(lc0));
+        for &c in &log_coeffs[1..] {
+            let off = self.a.intern_f32(c);
+            self.a.vbroadcastss_rip(3, Target::Rdata(off));
+            self.a.vfma213ps_rr(FmaOp::Fmadd, 0, 2, 3, true);
+        }
+        self.a.vbroadcastss_rip(3, Target::Rdata(self.rt.f32_two));
+        self.a.vbinps_rr(0x59, 1, 1, 3, true); // 2*u
+        self.a.vbinps_rr(0x59, 0, 0, 1, true); // t = 2*u*poly
+        self.a.vmovups_load(1, MemBase::Reg(RSP), 32); // kf
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_ln2_lo));
+        self.a.vfma231ps_rr(0, 1, 2, true);
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_ln2_hi));
+        self.a.vfma231ps_rr(0, 1, 2, true);
+
+        // Edge cases
+        self.a.vmovups_load(1, MemBase::Reg(RSP), 0);
+        self.a.vxorps_rr(2, 2, 2, true);
+        self.a.vcmpps(3, 1, 2, 0); // x == 0 -> -Inf
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_ninf));
+        self.a.vblendvps(0, 0, 4, 3);
+        self.a.vcmpps(3, 1, 2, 1); // x < 0 -> qNaN
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_qnan));
+        self.a.vblendvps(0, 0, 4, 3);
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_pinf));
+        self.a.vcmpps(3, 1, 2, 0); // x == +Inf -> +Inf
+        self.a.vblendvps(0, 0, 2, 3);
+        self.a.vcmpps(3, 1, 1, 3); // NaN -> x
+        self.a.vblendvps(0, 0, 1, 3);
+
+        self.a.mov_rr(RSP, RBP);
+        self.a.pop(RBP);
+        self.a.ret();
+
+        // 3. __rt_sin_ymm_f32 / __rt_cos_ymm_f32 / __rt_sincos_ymm_f32 (mode in ymm5: 0 or 1)
+        self.a.bind(self.rt.sin_ymm_f32);
+        self.a.vxorps_rr(5, 5, 5, true);
+        self.a.jmp(self.rt.sincos_ymm_f32);
+
+        self.a.bind(self.rt.cos_ymm_f32);
+        self.a.vbroadcastss_rip(5, Target::Rdata(self.rt.f32_i1));
+        self.a.bind(self.rt.sincos_ymm_f32);
+        self.a.push(RBP);
+        self.a.mov_rr(RBP, RSP);
+        self.a.and_ri(RSP, -32);
+        self.a.sub_ri(RSP, 128);
+        self.a.vmovups_store(MemBase::Reg(RSP), 0, 0);
+
+        self.a.vbroadcastss_rip(1, Target::Rdata(self.rt.f32_inv_pio2));
+        self.a.vbinps_rr(0x59, 1, 0, 1, true);
+        self.a.vroundps(1, 1, 0); // kf
+        self.a.vcvttps2dq(2, 1); // q
+        self.a.vpaddd(2, 2, 5); // q1 = q + is_cos
+        self.a.vmovups_store(MemBase::Reg(RSP), 32, 2);
+
+        self.a.vbroadcastss_rip(2, Target::Rdata(self.rt.f32_pio2_1));
+        self.a.vfnmadd213ps_rr(2, 1, 0, true);
+        self.a.vbroadcastss_rip(3, Target::Rdata(self.rt.f32_pio2_2));
+        self.a.vfnmadd231ps_rr(2, 1, 3, true);
+        self.a.vbroadcastss_rip(3, Target::Rdata(self.rt.f32_pio2_3));
+        self.a.vfnmadd231ps_rr(2, 1, 3, true); // r
+        self.a.vbinps_rr(0x59, 3, 2, 2, true); // r2
+
+        // s = r + r*r2*(s3 + r2*(s5 + r2*(s7 + r2*s9)))
+        let sin_c: [f32; 4] = [1.0 / 362880.0, -1.0 / 5040.0, 1.0 / 120.0, -1.0 / 6.0];
+        let sc0 = self.a.intern_f32(sin_c[0]);
+        self.a.vbroadcastss_rip(0, Target::Rdata(sc0));
+        for &c in &sin_c[1..] {
+            let off = self.a.intern_f32(c);
+            self.a.vbroadcastss_rip(4, Target::Rdata(off));
+            self.a.vfma213ps_rr(FmaOp::Fmadd, 0, 3, 4, true);
+        }
+        self.a.vbinps_rr(0x59, 4, 2, 3, true); // r*r2
+        self.a.vfma213ps_rr(FmaOp::Fmadd, 0, 4, 2, true); // ymm0 = s
+
+        // c = 1 + r2*(-0.5 + r2*(c4 + r2*(c6 + r2*c8)))
+        let cos_c: [f32; 4] = [1.0 / 40320.0, -1.0 / 720.0, 1.0 / 24.0, -0.5];
+        let cc0 = self.a.intern_f32(cos_c[0]);
+        self.a.vbroadcastss_rip(1, Target::Rdata(cc0));
+        for &c in &cos_c[1..] {
+            let off = self.a.intern_f32(c);
+            self.a.vbroadcastss_rip(4, Target::Rdata(off));
+            self.a.vfma213ps_rr(FmaOp::Fmadd, 1, 3, 4, true);
+        }
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.f32_one));
+        self.a.vfma213ps_rr(FmaOp::Fmadd, 1, 3, 4, true); // ymm1 = c
+
+        // Select s vs c by bit 0 of q1, negate by bit 1 of q1
+        self.a.vmovups_load(2, MemBase::Reg(RSP), 32);
+        self.a.vpslld(3, 2, 31);
+        self.a.vblendvps(0, 0, 1, 3);
+        self.a.vpslld(3, 2, 30);
+        self.a.vbroadcastss_rip(4, Target::Rdata(self.rt.neg_mask_f32));
+        self.a.vpand(3, 3, 4, true);
+        self.a.vxorps_rr(0, 0, 3, true);
+
+        // NaN / Inf -> NaN (x - x is NaN iff x is NaN or +-Inf)
+        self.a.vmovups_load(1, MemBase::Reg(RSP), 0);
+        self.a.vbinps_rr(0x5C, 2, 1, 1, true);
+        self.a.vcmpps(3, 2, 2, 3);
+        self.a.vblendvps(0, 0, 2, 3);
+
+        self.a.mov_rr(RSP, RBP);
+        self.a.pop(RBP);
+        self.a.ret();
+    }
+
+    fn emit_rc_and_trace_helpers(&mut self) {
+        // __rt_retain_str(rcx = hdr): preserves RCX; no-op if null or rc < 0
+        self.a.bind(self.rt.retain_str);
+        let lbl_rs_ret = self.a.new_label();
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::E, lbl_rs_ret);
+        self.a.mov_rm(RAX, RCX, STR_RC);
+        self.a.test_rr(RAX, RAX);
+        self.a.jcc(Cc::S, lbl_rs_ret);
+        self.a.inc_m(RCX, STR_RC);
+        self.a.bind(lbl_rs_ret);
+        self.a.ret();
+
+        // __rt_release_str(rcx = hdr): no-op if null or rc <= 0; frees hdr on rc == 0
+        self.a.bind(self.rt.release_str);
+        let lbl_rls_ret = self.a.new_label();
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::E, lbl_rls_ret);
+        self.a.mov_rm(RAX, RCX, STR_RC);
+        self.a.test_rr(RAX, RAX);
+        self.a.jcc(Cc::Le, lbl_rls_ret);
+        self.a.dec_m(RCX, STR_RC);
+        self.a.jcc(Cc::Ne, lbl_rls_ret);
+        self.a.push(RBX);
+        self.a.sub_ri(RSP, 32); // (1 + 1)*8 + 32 = 48 (% 16 == 0)
+        self.a.mov_rr(RBX, RCX);
+        self.a.call_iat(Import::GetProcessHeap);
+        self.a.mov_rr(RCX, RAX);
+        self.a.xor_r32(RDX);
+        self.a.mov_rr(R8, RBX);
+        self.a.call_iat(Import::HeapFree);
+        self.a.add_ri(RSP, 32);
+        self.a.pop(RBX);
+        self.a.bind(lbl_rls_ret);
+        self.a.ret();
+
+        // __rt_retain_vec(rcx = hdr): preserves RCX; no-op if null or rc < 0
+        self.a.bind(self.rt.retain_vec);
+        let lbl_rv_ret = self.a.new_label();
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::E, lbl_rv_ret);
+        self.a.mov_rm(RAX, RCX, VEC_RC);
+        self.a.test_rr(RAX, RAX);
+        self.a.jcc(Cc::S, lbl_rv_ret);
+        self.a.inc_m(RCX, VEC_RC);
+        self.a.bind(lbl_rv_ret);
+        self.a.ret();
+
+        // __rt_release_vec(rcx = hdr): frees cuMemFree_v2(dev_ptr) if non-zero, then HeapFree(raw_ptr)
+        self.a.bind(self.rt.release_vec);
+        let lbl_rlv_ret = self.a.new_label();
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::E, lbl_rlv_ret);
+        self.a.mov_rm(RAX, RCX, VEC_RC);
+        self.a.test_rr(RAX, RAX);
+        self.a.jcc(Cc::Le, lbl_rlv_ret);
+        self.a.dec_m(RCX, VEC_RC);
+        self.a.jcc(Cc::Ne, lbl_rlv_ret);
+        self.a.push(RBX);
+        self.a.sub_ri(RSP, 32); // (1 + 1)*8 + 32 = 48 (% 16 == 0)
+        self.a.mov_rr(RBX, RCX);
+        let lbl_no_dev = self.a.new_label();
+        self.a.mov_rm(RCX, RBX, VEC_DEV_PTR);
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::E, lbl_no_dev);
+        self.a
+            .mov_r_rip(RAX, Target::Data(DATA_CUDA_API + CU_MEM_FREE * 8));
+        self.a.vzeroupper();
+        self.a.call_r(RAX);
+        self.a.bind(lbl_no_dev);
+        let lbl_no_raw = self.a.new_label();
+        self.a.mov_rm(RAX, RBX, VEC_RAW_PTR);
+        self.a.test_rr(RAX, RAX);
+        self.a.jcc(Cc::E, lbl_no_raw);
+        self.a.call_iat(Import::GetProcessHeap);
+        self.a.mov_rr(RCX, RAX);
+        self.a.xor_r32(RDX);
+        self.a.mov_rm(R8, RBX, VEC_RAW_PTR);
+        self.a.call_iat(Import::HeapFree);
+        self.a.bind(lbl_no_raw);
+        self.a.add_ri(RSP, 32);
+        self.a.pop(RBX);
+        self.a.bind(lbl_rlv_ret);
+        self.a.ret();
+
+        // __rt_trace_tier(rcx = tag_cstr, rdx = d0, r8 = d1, r9 = d2): emits zero bytes if !trace_tier
+        if self.opts.trace_tier {
+            self.a.bind(self.rt.trace_tier);
+            self.a.push(RBX);
+            self.a.push(RSI);
+            self.a.push(RDI);
+            self.a.push(R12);
+            self.a.push(R13);
+            self.a.push(R14);
+            self.a.push(R15);
+            self.a.sub_ri(RSP, 224); // (1 + 7)*8 + 224 = 288 (% 16 == 0); [rsp+48..192] buf, [rsp+40] written
+            self.a.mov_rr(R12, RCX); // tag
+            self.a.mov_rr(R13, RDX); // d0
+            self.a.mov_rr(R14, R8); // d1
+            self.a.mov_rr(R15, R9); // d2
+            self.a.lea_rm(RDI, RSP, 64);
+            self.a.mov_rr(RSI, RDI); // write cursor
+
+            // Copy "[trace] "
+            for &b in b"[trace] " {
+                self.a.mov_mb_i8(RSI, 0, b);
+                self.a.inc_r(RSI);
+            }
+            // Copy NUL-terminated tag
+            let lbl_cp = self.a.new_label();
+            let lbl_cp_done = self.a.new_label();
+            self.a.bind(lbl_cp);
+            self.a.movzx_r64_mb(RAX, MemBase::Reg(R12), 0);
+            self.a.test_rr(RAX, RAX);
+            self.a.jcc(Cc::E, lbl_cp_done);
+            self.a.mov_mb_reg8(RSI, 0, RAX);
+            self.a.inc_r(RSI);
+            self.a.inc_r(R12);
+            self.a.jmp(lbl_cp);
+            self.a.bind(lbl_cp_done);
+            self.a.mov_mb_i8(RSI, 0, b' ');
+            self.a.inc_r(RSI);
+
+            let lbl_mm_fmt = self.a.new_label();
+            let lbl_fmt_done = self.a.new_label();
+            self.a.test_rr(R14, R14);
+            self.a.jcc(Cc::Ns, lbl_mm_fmt);
+            // 1D: "n=<d0>"
+            self.a.mov_mb_i8(RSI, 0, b'n');
+            self.a.mov_mb_i8(RSI, 1, b'=');
+            self.a.add_ri(RSI, 2);
+            self.emit_u64_decimal(R13);
+            self.a.jmp(lbl_fmt_done);
+
+            self.a.bind(lbl_mm_fmt);
+            // 3D: "<d0>x<d1>x<d2>"
+            self.emit_u64_decimal(R13);
+            self.a.mov_mb_i8(RSI, 0, b'x');
+            self.a.inc_r(RSI);
+            self.emit_u64_decimal(R14);
+            self.a.mov_mb_i8(RSI, 0, b'x');
+            self.a.inc_r(RSI);
+            self.emit_u64_decimal(R15);
+
+            self.a.bind(lbl_fmt_done);
+            self.a.mov_mb_i8(RSI, 0, b'\n');
+            self.a.inc_r(RSI);
+
+            self.a.mov_rr(R8, RSI);
+            self.a.sub_rr(R8, RDI);
+            self.a.mov_r_rip(RCX, Target::Data(DATA_STDERR));
+            self.a.mov_rr(RDX, RDI);
+            self.a.lea_rm(R9, RSP, 40);
+            self.a.mov_mi32(RSP, 32, 0);
+            self.a.vzeroupper();
+            self.a.call_iat(Import::WriteFile);
+
+            self.a.add_ri(RSP, 224);
+            self.a.pop(R15);
+            self.a.pop(R14);
+            self.a.pop(R13);
+            self.a.pop(R12);
+            self.a.pop(RDI);
+            self.a.pop(RSI);
+            self.a.pop(RBX);
+            self.a.ret();
+        }
     }
 
     fn emit_trig_helpers(&mut self) {
@@ -3353,12 +4583,15 @@ impl<'a> Compiler<'a> {
         self.a.test_r32(RAX, RAX);
         self.a.jcc(Cc::Ne, lbl_cu_fail);
 
-        // Load k_dot, k_sum, k_matmul, and k_vp_0..
+        // Load k_dot, k_sum, k_matmul, k_dot32, k_sum32, k_matmul32, and k_vp_0..
         self.a.mov_r_rip(R13, Target::Data(DATA_CUDA_MOD));
         let fixed_kernels = [
             (DATA_CUDA_K_DOT, self.rt.s_k_dot),
             (DATA_CUDA_K_SUM, self.rt.s_k_sum),
             (DATA_CUDA_K_MATMUL, self.rt.s_k_matmul),
+            (DATA_CUDA_K_DOT32, self.rt.s_k_dot32),
+            (DATA_CUDA_K_SUM32, self.rt.s_k_sum32),
+            (DATA_CUDA_K_MATMUL32, self.rt.s_k_matmul32),
         ];
         for (dst_off, name_off) in fixed_kernels {
             self.a.lea_rip(RCX, Target::Data(dst_off));
@@ -3431,9 +4664,10 @@ impl<'a> Compiler<'a> {
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::Ne, lbl_has_dev);
 
-        // Allocate dev_ptr = cuMemAlloc(max(len * 8, 8))
+        // Allocate dev_ptr = cuMemAlloc(max(len << elem_shift, 8))
         self.a.mov_rm(RDX, RBX, VEC_LEN);
-        self.a.shl_ri(RDX, 3);
+        self.a.mov_rm32(RCX, RBX, VEC_ELEM_SHIFT);
+        self.a.shl_r_cl(RDX);
         let lbl_sz_ok = self.a.new_label();
         self.a.test_rr(RDX, RDX);
         self.a.jcc(Cc::Ne, lbl_sz_ok);
@@ -3451,7 +4685,7 @@ impl<'a> Compiler<'a> {
         let lbl_ed_done = self.a.new_label();
         self.a.test_rr(RSI, RSI);
         self.a.jcc(Cc::E, lbl_ed_done);
-        self.a.mov_rm(RAX, RBX, VEC_STATE);
+        self.a.mov_rm32(RAX, RBX, VEC_STATE);
         self.a.cmp_ri(RAX, STATE_HOST_ONLY);
         let lbl_do_htod = self.a.new_label();
         self.a.jcc(Cc::E, lbl_do_htod);
@@ -3460,7 +4694,8 @@ impl<'a> Compiler<'a> {
 
         self.a.bind(lbl_do_htod);
         self.a.mov_rm(R8, RBX, VEC_LEN);
-        self.a.shl_ri(R8, 3);
+        self.a.mov_rm32(RCX, RBX, VEC_ELEM_SHIFT);
+        self.a.shl_r_cl(R8);
         self.a.test_rr(R8, R8);
         let lbl_mark_sync = self.a.new_label();
         self.a.jcc(Cc::E, lbl_mark_sync);
@@ -3492,7 +4727,8 @@ impl<'a> Compiler<'a> {
         let lbl_sh_done = self.a.new_label();
         self.a.jcc(Cc::Ne, lbl_sh_done);
         self.a.mov_rm(R8, RBX, VEC_LEN);
-        self.a.shl_ri(R8, 3);
+        self.a.mov_rm32(RCX, RBX, VEC_ELEM_SHIFT);
+        self.a.shl_r_cl(R8);
         self.a.test_rr(R8, R8);
         let lbl_sh_sync = self.a.new_label();
         self.a.jcc(Cc::E, lbl_sh_sync);
@@ -3558,13 +4794,33 @@ impl<'a> Compiler<'a> {
         self.a.mov_ri32(RCX, 1);
         self.a.call_iat(Import::ExitProcess);
 
-        // 2. __rt_alloc_vec(rcx = n_i64, xmm0 = init_f64) -> rax = 32B hdr
-        self.a.bind(self.rt.alloc_vec);
+        self.emit_alloc_vec_helper(self.rt.alloc_vec, false);
+        self.emit_alloc_vec_helper(self.rt.alloc_vec32, true);
+        self.emit_sum_helpers(self.rt.sum_worker, self.rt.sum, false);
+        self.emit_sum_helpers(self.rt.sum32_worker, self.rt.sum32, true);
+        self.emit_dot_helpers(self.rt.dot_worker, self.rt.dot, false);
+        self.emit_dot_helpers(self.rt.dot32_worker, self.rt.dot32, true);
+        self.emit_matmul_helpers(self.rt.matmul_worker, self.rt.matmul, false);
+        self.emit_matmul_helpers(self.rt.matmul32_worker, self.rt.matmul32, true);
+    }
+
+    fn emit_alloc_vec_helper(&mut self, lbl: Label, is_f32: bool) {
+        let elem_shift: u8 = if is_f32 { 2 } else { 3 };
+        let elem_bytes: i32 = if is_f32 { 4 } else { 8 };
+        let lane_w: i32 = if is_f32 { 8 } else { 4 };
+        // (rcx = n_i64, xmm0 = init_f64) -> rax = 64B-aligned header with raw_ptr & rc=1
+        self.a.bind(lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.push(RDI);
-        self.a.sub_ri(RSP, 32);
-        self.a.vmovq_r_x(RDI, 0);
+        self.a.push(R12);
+        self.a.sub_ri(RSP, 40); // (1 + 4)*8 + 40 = 80 (% 16 == 0)
+        if is_f32 {
+            self.a.vcvtsd2ss(0, 0);
+            self.a.vmovd_r_x(RDI, 0);
+        } else {
+            self.a.vmovq_r_x(RDI, 0);
+        }
         let lbl_nonneg_n = self.a.new_label();
         self.a.test_rr(RCX, RCX);
         self.a.jcc(Cc::G, lbl_nonneg_n);
@@ -3575,15 +4831,15 @@ impl<'a> Compiler<'a> {
         self.a.jcc(Cc::A, self.rt.abort);
         self.a.mov_rr(RBX, RCX);
         self.a.mov_rr(RSI, RBX);
-        self.a.shl_ri(RSI, 3);
-        self.a.add_ri(RSI, 64);
+        self.a.shl_ri(RSI, elem_shift);
+        self.a.add_ri(RSI, 96); // <=31 align + 64 header
         self.a.call_iat(Import::GetProcessHeap);
         self.a.mov_rr(RCX, RAX);
         let lbl_nonzero_init = self.a.new_label();
         let lbl_do_alloc = self.a.new_label();
         self.a.test_rr(RDI, RDI);
         self.a.jcc(Cc::Ne, lbl_nonzero_init);
-        self.a.mov_ri32(RDX, 8);
+        self.a.mov_ri32(RDX, 8); // HEAP_ZERO_MEMORY
         self.a.jmp(lbl_do_alloc);
         self.a.bind(lbl_nonzero_init);
         self.a.xor_r32(RDX);
@@ -3592,74 +4848,103 @@ impl<'a> Compiler<'a> {
         self.a.call_iat(Import::HeapAlloc);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, self.rt.abort);
+        self.a.mov_rr(R12, RAX); // save exact unaligned raw_ptr for HeapFree!
         self.a.add_ri(RAX, 31);
         self.a.and_ri(RAX, -32);
-        self.a.lea_rm(RDX, RAX, 32); // host_ptr (32-byte aligned!)
+        self.a.lea_rm(RDX, RAX, 64); // 32-byte aligned host_ptr
         self.a.mov_mr(RAX, VEC_HOST_PTR, RDX);
         self.a.mov_mr(RAX, VEC_LEN, RBX);
         self.a.mov_mi32(RAX, VEC_DEV_PTR, 0);
         self.a.mov_mi32(RAX, VEC_STATE, STATE_HOST_ONLY);
+        self.a.mov_mr(RAX, VEC_RAW_PTR, R12);
+        self.a.mov_mi32(RAX, VEC_RC, 1);
+        self.a.mov_mi32(RAX, VEC_ELEM_SHIFT, elem_shift as i32);
 
         let lbl_alloc_done = self.a.new_label();
         self.a.test_rr(RDI, RDI);
         self.a.jcc(Cc::E, lbl_alloc_done);
         self.a.test_rr(RBX, RBX);
         self.a.jcc(Cc::E, lbl_alloc_done);
-        self.a.vmovq_x_r(0, RDI);
-        self.a.vex_rr(2, false, true, 1, 0x19, 0, 0, 0); // vbroadcastsd ymm0, xmm0
+        if is_f32 {
+            self.a.vmovd_x_r(0, RDI);
+            self.a.vbroadcastss_x(0, 0);
+        } else {
+            self.a.vmovq_x_r(0, RDI);
+            self.a.vex_rr(2, false, true, 1, 0x19, 0, 0, 0); // vbroadcastsd ymm0, xmm0
+        }
         self.a.mov_rr(RCX, RBX);
         let lbl_fill4 = self.a.new_label();
         let lbl_fill1_chk = self.a.new_label();
         let lbl_fill1 = self.a.new_label();
         let lbl_fill_done = self.a.new_label();
-        self.a.cmp_ri(RCX, 4);
+        self.a.cmp_ri(RCX, lane_w);
         self.a.jcc(Cc::B, lbl_fill1_chk);
         self.a.bind(lbl_fill4);
-        self.a.vmovupd_store(MemBase::Reg(RDX), 0, 0);
+        if is_f32 {
+            self.a.vmovups_store(MemBase::Reg(RDX), 0, 0);
+        } else {
+            self.a.vmovupd_store(MemBase::Reg(RDX), 0, 0);
+        }
         self.a.add_ri(RDX, 32);
-        self.a.sub_ri(RCX, 4);
-        self.a.cmp_ri(RCX, 4);
+        self.a.sub_ri(RCX, lane_w);
+        self.a.cmp_ri(RCX, lane_w);
         self.a.jcc(Cc::Ae, lbl_fill4);
         self.a.bind(lbl_fill1_chk);
         self.a.test_rr(RCX, RCX);
         self.a.jcc(Cc::E, lbl_fill_done);
         self.a.bind(lbl_fill1);
-        self.a.vmovsd_store(MemBase::Reg(RDX), 0, 0);
-        self.a.add_ri(RDX, 8);
+        if is_f32 {
+            self.a.vmovss_store(MemBase::Reg(RDX), 0, 0);
+        } else {
+            self.a.vmovsd_store(MemBase::Reg(RDX), 0, 0);
+        }
+        self.a.add_ri(RDX, elem_bytes);
         self.a.dec_r(RCX);
         self.a.jcc(Cc::Ne, lbl_fill1);
         self.a.bind(lbl_fill_done);
         self.a.vzeroupper();
         self.a.bind(lbl_alloc_done);
-        self.a.add_ri(RSP, 32);
+        self.a.add_ri(RSP, 40);
+        self.a.pop(R12);
         self.a.pop(RDI);
         self.a.pop(RSI);
         self.a.pop(RBX);
         self.a.ret();
+    }
 
-        // 3. __rt_sum_worker(rcx=wid, rdx=nt, r8=ctx: [host_ptr, len, partial[16]])
-        self.a.bind(self.rt.sum_worker);
+    fn emit_sum_helpers(&mut self, worker_lbl: Label, main_lbl: Label, is_f32: bool) {
+        let elem_shift: u8 = if is_f32 { 2 } else { 3 };
+        let elem_bytes: i32 = if is_f32 { 4 } else { 8 };
+        let lane_w: i32 = if is_f32 { 8 } else { 4 };
+        let unroll_w: i32 = lane_w * 4;
+        let k_data = if is_f32 {
+            DATA_CUDA_K_SUM32
+        } else {
+            DATA_CUDA_K_SUM
+        };
+
+        // worker(rcx=wid, rdx=nt, r8=ctx: [host_ptr, len, partial[16]])
+        self.a.bind(worker_lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         let lbl_sw_empty = self.a.new_label();
-        let lbl_sw_ret = self.a.new_label();
-        self.a.mov_rm(R9, R8, 8); // total_len
-        self.a.mov_rr(R10, RCX); // wid
-        self.a.mov_rr(R11, RDX); // nt
+        self.a.mov_rm(R9, R8, 8);
+        self.a.mov_rr(R10, RCX);
+        self.a.mov_rr(R11, RDX);
         self.a.mov_rr(RAX, R10);
         self.a.mul_r(R9);
         self.a.div_r(R11);
-        self.a.mov_rr(RBX, RAX); // start
+        self.a.mov_rr(RBX, RAX);
         self.a.lea_rm(RAX, R10, 1);
         self.a.mul_r(R9);
         self.a.div_r(R11);
-        self.a.sub_rr(RAX, RBX); // my_len
+        self.a.sub_rr(RAX, RBX);
         self.a.mov_rr(RDX, RAX);
         self.a.vxorpd_rr(0, 0, 0, true);
         self.a.test_rr(RDX, RDX);
         self.a.jcc(Cc::Le, lbl_sw_empty);
-        self.a.mov_rm(RCX, R8, 0); // host_ptr
-        self.a.shl_ri(RBX, 3);
+        self.a.mov_rm(RCX, R8, 0);
+        self.a.shl_ri(RBX, elem_shift);
         self.a.add_rr(RCX, RBX);
         self.a.vxorpd_rr(1, 1, 1, true);
         self.a.vxorpd_rr(2, 2, 2, true);
@@ -3668,51 +4953,68 @@ impl<'a> Compiler<'a> {
         let lbl_s4l = self.a.new_label();
         let lbl_sh = self.a.new_label();
         let lbl_s1 = self.a.new_label();
-        self.a.cmp_ri(RDX, 16);
+        self.a.cmp_ri(RDX, unroll_w);
         self.a.jcc(Cc::B, lbl_s4);
         let lbl_s16 = self.a.new_label();
         self.a.bind(lbl_s16);
         for k in 0..4u8 {
-            self.a
-                .vbin_rm(0x58, k, k, MemBase::Reg(RCX), (k as i32) * 32, true);
+            if is_f32 {
+                self.a
+                    .vbinps_rm(0x58, k, k, MemBase::Reg(RCX), (k as i32) * 32, true);
+            } else {
+                self.a
+                    .vbin_rm(0x58, k, k, MemBase::Reg(RCX), (k as i32) * 32, true);
+            }
         }
         self.a.add_ri(RCX, 128);
-        self.a.sub_ri(RDX, 16);
-        self.a.cmp_ri(RDX, 16);
+        self.a.sub_ri(RDX, unroll_w);
+        self.a.cmp_ri(RDX, unroll_w);
         self.a.jcc(Cc::Ae, lbl_s16);
         self.a.bind(lbl_s4);
-        self.a.cmp_ri(RDX, 4);
+        self.a.cmp_ri(RDX, lane_w);
         self.a.jcc(Cc::B, lbl_sh);
         self.a.bind(lbl_s4l);
-        self.a.vbin_rm(0x58, 0, 0, MemBase::Reg(RCX), 0, true);
+        if is_f32 {
+            self.a.vbinps_rm(0x58, 0, 0, MemBase::Reg(RCX), 0, true);
+        } else {
+            self.a.vbin_rm(0x58, 0, 0, MemBase::Reg(RCX), 0, true);
+        }
         self.a.add_ri(RCX, 32);
-        self.a.sub_ri(RDX, 4);
-        self.a.cmp_ri(RDX, 4);
+        self.a.sub_ri(RDX, lane_w);
+        self.a.cmp_ri(RDX, lane_w);
         self.a.jcc(Cc::Ae, lbl_s4l);
         self.a.bind(lbl_sh);
-        self.a.hsum_ymm0_to_3();
+        if is_f32 {
+            self.a.hsum_ymm0_to_3_f32();
+        } else {
+            self.a.hsum_ymm0_to_3();
+        }
         self.a.test_rr(RDX, RDX);
         self.a.jcc(Cc::E, lbl_sw_empty);
         self.a.bind(lbl_s1);
-        self.a.vbin_rm(0x58, 0, 0, MemBase::Reg(RCX), 0, false);
-        self.a.add_ri(RCX, 8);
+        if is_f32 {
+            self.a.vmovss_load(1, MemBase::Reg(RCX), 0);
+            self.a.vcvtss2sd(1, 1);
+            self.a.vbin_rr(0x58, 0, 0, 1, false);
+        } else {
+            self.a.vbin_rm(0x58, 0, 0, MemBase::Reg(RCX), 0, false);
+        }
+        self.a.add_ri(RCX, elem_bytes);
         self.a.dec_r(RDX);
         self.a.jcc(Cc::Ne, lbl_s1);
         self.a.bind(lbl_sw_empty);
         self.a
             .vmovsd_store(MemBase::Sib { base: R8, idx: R10, scale: 3 }, 16, 0);
-        self.a.bind(lbl_sw_ret);
         self.a.vzeroupper();
         self.a.pop(RSI);
         self.a.pop(RBX);
         self.a.ret();
 
-        // 4. __rt_sum(rcx = hdr) -> xmm0 (auto-tiers ST / MT / GPU)
-        self.a.bind(self.rt.sum);
+        // main(rcx = hdr) -> xmm0 (auto-tiers ST / MT / GPU)
+        self.a.bind(main_lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.sub_ri(RSP, 232); // (1 + 2)*8 + 232 = 256 (% 16 == 0)
-        // [rsp+64]..: ctx[host_ptr, len, partial[16]]
         self.a.mov_rr(RBX, RCX);
         self.a.mov_rm(RSI, RBX, VEC_LEN);
         let lbl_sum_zero = self.a.new_label();
@@ -3735,10 +5037,17 @@ impl<'a> Compiler<'a> {
         self.a.call_lbl(self.rt.cuda_init);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, lbl_sum_cpu);
+        self.emit_trace_1d(
+            if is_f32 {
+                self.rt.t_gpu_fp32
+            } else {
+                self.rt.t_gpu_fp64
+            },
+            RSI,
+        );
         self.a.mov_rr(RCX, RBX);
         self.a.mov_ri32(RDX, 1);
         self.a.call_lbl(self.rt.vec_ensure_dev);
-        // kp vals at [rsp+64..88], ptrs at [rsp+96..120]
         self.a.mov_mr(RSP, 64, RSI);
         self.a.mov_rm(RAX, RBX, VEC_DEV_PTR);
         self.a.mov_mr(RSP, 72, RAX);
@@ -3758,7 +5067,7 @@ impl<'a> Compiler<'a> {
         self.a.mov_ri32(RAX, CUDA_SCRATCH_BLOCKS as u32);
         self.a.bind(lbl_sg_ok);
         self.a.mov_rr(RSI, RAX);
-        self.a.mov_r_rip(RCX, Target::Data(DATA_CUDA_K_SUM));
+        self.a.mov_r_rip(RCX, Target::Data(k_data));
         self.a.mov_rr(RDX, RSI);
         self.a.mov_ri32(R8, 1);
         self.a.mov_ri32(R9, 256);
@@ -3796,15 +5105,31 @@ impl<'a> Compiler<'a> {
         let lbl_sum_mt = self.a.new_label();
         self.a.cmp_ri(RSI, MT_VEC_THRESH);
         self.a.jcc(Cc::Ge, lbl_sum_mt);
+        self.emit_trace_1d(
+            if is_f32 {
+                self.rt.t_st_fp32
+            } else {
+                self.rt.t_st_fp64
+            },
+            RSI,
+        );
         self.a.xor_r32(RCX);
         self.a.mov_ri32(RDX, 1);
         self.a.lea_rm(R8, RSP, 64);
-        self.a.call_lbl(self.rt.sum_worker);
+        self.a.call_lbl(worker_lbl);
         self.a.vmovsd_load(0, MemBase::Reg(RSP), 80);
         self.a.jmp(lbl_sum_ret);
 
         self.a.bind(lbl_sum_mt);
-        self.a.lea_lbl(RCX, self.rt.sum_worker);
+        self.emit_trace_1d(
+            if is_f32 {
+                self.rt.t_mt_fp32
+            } else {
+                self.rt.t_mt_fp64
+            },
+            RSI,
+        );
+        self.a.lea_lbl(RCX, worker_lbl);
         self.a.lea_rm(RDX, RSP, 64);
         self.a.call_lbl(self.rt.pool_run);
         self.a.vxorpd_rr(0, 0, 0, false);
@@ -3827,14 +5152,26 @@ impl<'a> Compiler<'a> {
         self.a.pop(RSI);
         self.a.pop(RBX);
         self.a.ret();
+    }
 
-        // 5. __rt_dot_worker(rcx=wid, rdx=nt, r8=ctx: [a_ptr, b_ptr, len, partial[16]])
-        self.a.bind(self.rt.dot_worker);
+    fn emit_dot_helpers(&mut self, worker_lbl: Label, main_lbl: Label, is_f32: bool) {
+        let elem_shift: u8 = if is_f32 { 2 } else { 3 };
+        let elem_bytes: i32 = if is_f32 { 4 } else { 8 };
+        let lane_w: i32 = if is_f32 { 8 } else { 4 };
+        let unroll_w: i32 = lane_w * 4;
+        let k_data = if is_f32 {
+            DATA_CUDA_K_DOT32
+        } else {
+            DATA_CUDA_K_DOT
+        };
+
+        // worker(rcx=wid, rdx=nt, r8=ctx: [a_ptr, b_ptr, len, partial[16]])
+        self.a.bind(worker_lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.push(RDI);
         let lbl_dw_empty = self.a.new_label();
-        self.a.mov_rm(R9, R8, 16); // total_len
+        self.a.mov_rm(R9, R8, 16);
         self.a.mov_rr(R10, RCX);
         self.a.mov_rr(R11, RDX);
         self.a.mov_rr(RAX, R10);
@@ -3845,11 +5182,11 @@ impl<'a> Compiler<'a> {
         self.a.mul_r(R9);
         self.a.div_r(R11);
         self.a.sub_rr(RAX, RBX);
-        self.a.mov_rr(RSI, RAX); // my_len
+        self.a.mov_rr(RSI, RAX);
         self.a.vxorpd_rr(0, 0, 0, true);
         self.a.test_rr(RSI, RSI);
         self.a.jcc(Cc::Le, lbl_dw_empty);
-        self.a.shl_ri(RBX, 3);
+        self.a.shl_ri(RBX, elem_shift);
         self.a.mov_rm(RCX, R8, 0);
         self.a.add_rr(RCX, RBX);
         self.a.mov_rm(RDX, R8, 8);
@@ -3861,41 +5198,63 @@ impl<'a> Compiler<'a> {
         let lbl_d4l = self.a.new_label();
         let lbl_dh = self.a.new_label();
         let lbl_d1 = self.a.new_label();
-        self.a.cmp_ri(RSI, 16);
+        self.a.cmp_ri(RSI, unroll_w);
         self.a.jcc(Cc::B, lbl_d4);
         let lbl_d16 = self.a.new_label();
         self.a.bind(lbl_d16);
         for k in 0..4u8 {
             let tmp = 4 + (k & 1);
             let off = (k as i32) * 32;
-            self.a.vmovupd_load(tmp, MemBase::Reg(RCX), off);
-            self.a.vfma231_rm(k, tmp, MemBase::Reg(RDX), off, true);
+            if is_f32 {
+                self.a.vmovups_load(tmp, MemBase::Reg(RCX), off);
+                self.a.vfma231ps_rm(k, tmp, MemBase::Reg(RDX), off, true);
+            } else {
+                self.a.vmovupd_load(tmp, MemBase::Reg(RCX), off);
+                self.a.vfma231_rm(k, tmp, MemBase::Reg(RDX), off, true);
+            }
         }
         self.a.add_ri(RCX, 128);
         self.a.add_ri(RDX, 128);
-        self.a.sub_ri(RSI, 16);
-        self.a.cmp_ri(RSI, 16);
+        self.a.sub_ri(RSI, unroll_w);
+        self.a.cmp_ri(RSI, unroll_w);
         self.a.jcc(Cc::Ae, lbl_d16);
         self.a.bind(lbl_d4);
-        self.a.cmp_ri(RSI, 4);
+        self.a.cmp_ri(RSI, lane_w);
         self.a.jcc(Cc::B, lbl_dh);
         self.a.bind(lbl_d4l);
-        self.a.vmovupd_load(4, MemBase::Reg(RCX), 0);
-        self.a.vfma231_rm(0, 4, MemBase::Reg(RDX), 0, true);
+        if is_f32 {
+            self.a.vmovups_load(4, MemBase::Reg(RCX), 0);
+            self.a.vfma231ps_rm(0, 4, MemBase::Reg(RDX), 0, true);
+        } else {
+            self.a.vmovupd_load(4, MemBase::Reg(RCX), 0);
+            self.a.vfma231_rm(0, 4, MemBase::Reg(RDX), 0, true);
+        }
         self.a.add_ri(RCX, 32);
         self.a.add_ri(RDX, 32);
-        self.a.sub_ri(RSI, 4);
-        self.a.cmp_ri(RSI, 4);
+        self.a.sub_ri(RSI, lane_w);
+        self.a.cmp_ri(RSI, lane_w);
         self.a.jcc(Cc::Ae, lbl_d4l);
         self.a.bind(lbl_dh);
-        self.a.hsum_ymm0_to_3();
+        if is_f32 {
+            self.a.hsum_ymm0_to_3_f32();
+        } else {
+            self.a.hsum_ymm0_to_3();
+        }
         self.a.test_rr(RSI, RSI);
         self.a.jcc(Cc::E, lbl_dw_empty);
         self.a.bind(lbl_d1);
-        self.a.vmovsd_load(4, MemBase::Reg(RCX), 0);
-        self.a.vfma231_rm(0, 4, MemBase::Reg(RDX), 0, false);
-        self.a.add_ri(RCX, 8);
-        self.a.add_ri(RDX, 8);
+        if is_f32 {
+            self.a.vmovss_load(4, MemBase::Reg(RCX), 0);
+            self.a.vcvtss2sd(4, 4);
+            self.a.vmovss_load(5, MemBase::Reg(RDX), 0);
+            self.a.vcvtss2sd(5, 5);
+            self.a.vfma231_rr(0, 4, 5, false);
+        } else {
+            self.a.vmovsd_load(4, MemBase::Reg(RCX), 0);
+            self.a.vfma231_rm(0, 4, MemBase::Reg(RDX), 0, false);
+        }
+        self.a.add_ri(RCX, elem_bytes);
+        self.a.add_ri(RDX, elem_bytes);
         self.a.dec_r(RSI);
         self.a.jcc(Cc::Ne, lbl_d1);
         self.a.bind(lbl_dw_empty);
@@ -3907,14 +5266,14 @@ impl<'a> Compiler<'a> {
         self.a.pop(RBX);
         self.a.ret();
 
-        // 6. __rt_dot(rcx = a, rdx = b) -> xmm0 (auto-tiers ST / MT / GPU)
-        self.a.bind(self.rt.dot);
+        // main(rcx = a, rdx = b) -> xmm0 (auto-tiers ST / MT / GPU)
+        self.a.bind(main_lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.push(RDI);
         self.a.sub_ri(RSP, 224); // (1 + 3)*8 + 224 = 256 (% 16 == 0)
-        self.a.mov_rr(RBX, RCX); // a
-        self.a.mov_rr(RDI, RDX); // b
+        self.a.mov_rr(RBX, RCX);
+        self.a.mov_rr(RDI, RDX);
         self.a.mov_rm(RSI, RBX, VEC_LEN);
         self.a.cmp_rm(RSI, RDI, VEC_LEN);
         self.a.jcc(Cc::Ne, self.rt.abort);
@@ -3942,6 +5301,14 @@ impl<'a> Compiler<'a> {
         self.a.call_lbl(self.rt.cuda_init);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, lbl_dot_cpu);
+        self.emit_trace_1d(
+            if is_f32 {
+                self.rt.t_gpu_fp32
+            } else {
+                self.rt.t_gpu_fp64
+            },
+            RSI,
+        );
         self.a.mov_rr(RCX, RBX);
         self.a.mov_ri32(RDX, 1);
         self.a.call_lbl(self.rt.vec_ensure_dev);
@@ -3970,7 +5337,7 @@ impl<'a> Compiler<'a> {
         self.a.mov_ri32(RAX, CUDA_SCRATCH_BLOCKS as u32);
         self.a.bind(lbl_dg_ok);
         self.a.mov_rr(RSI, RAX);
-        self.a.mov_r_rip(RCX, Target::Data(DATA_CUDA_K_DOT));
+        self.a.mov_r_rip(RCX, Target::Data(k_data));
         self.a.mov_rr(RDX, RSI);
         self.a.mov_ri32(R8, 1);
         self.a.mov_ri32(R9, 256);
@@ -4012,15 +5379,31 @@ impl<'a> Compiler<'a> {
         let lbl_dot_mt = self.a.new_label();
         self.a.cmp_ri(RSI, MT_VEC_THRESH);
         self.a.jcc(Cc::Ge, lbl_dot_mt);
+        self.emit_trace_1d(
+            if is_f32 {
+                self.rt.t_st_fp32
+            } else {
+                self.rt.t_st_fp64
+            },
+            RSI,
+        );
         self.a.xor_r32(RCX);
         self.a.mov_ri32(RDX, 1);
         self.a.lea_rm(R8, RSP, 64);
-        self.a.call_lbl(self.rt.dot_worker);
+        self.a.call_lbl(worker_lbl);
         self.a.vmovsd_load(0, MemBase::Reg(RSP), 88);
         self.a.jmp(lbl_dot_ret);
 
         self.a.bind(lbl_dot_mt);
-        self.a.lea_lbl(RCX, self.rt.dot_worker);
+        self.emit_trace_1d(
+            if is_f32 {
+                self.rt.t_mt_fp32
+            } else {
+                self.rt.t_mt_fp64
+            },
+            RSI,
+        );
+        self.a.lea_lbl(RCX, worker_lbl);
         self.a.lea_rm(RDX, RSP, 64);
         self.a.call_lbl(self.rt.pool_run);
         self.a.vxorpd_rr(0, 0, 0, false);
@@ -4044,9 +5427,26 @@ impl<'a> Compiler<'a> {
         self.a.pop(RSI);
         self.a.pop(RBX);
         self.a.ret();
+    }
 
-        // 7. __rt_matmul_worker(rcx=wid, rdx=nt, r8=ctx: [a_ptr, b_ptr, c_ptr, m, k, n])
-        self.a.bind(self.rt.matmul_worker);
+    fn emit_matmul_helpers(&mut self, worker_lbl: Label, main_lbl: Label, is_f32: bool) {
+        let elem_shift: u8 = if is_f32 { 2 } else { 3 };
+        let elem_bytes: i32 = if is_f32 { 4 } else { 8 };
+        let lane_w: i32 = if is_f32 { 8 } else { 4 };
+        let unroll_w: i32 = lane_w * 4;
+        let alloc_lbl = if is_f32 {
+            self.rt.alloc_vec32
+        } else {
+            self.rt.alloc_vec
+        };
+        let gpu_thresh = if is_f32 {
+            GPU_MATMUL32_THRESH
+        } else {
+            GPU_MATMUL_THRESH
+        };
+
+        // worker(rcx=wid, rdx=nt, r8=ctx: [a_ptr, b_ptr, c_ptr, m, k, n])
+        self.a.bind(worker_lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.push(RDI);
@@ -4054,25 +5454,23 @@ impl<'a> Compiler<'a> {
         self.a.push(R13);
         self.a.push(R14);
         self.a.push(R15);
-        // Save stack args / locals: no calls, leaf function!
-        self.a.mov_rm(R9, R8, 24); // m
-        self.a.mov_rr(R10, RCX); // wid
-        self.a.mov_rr(R11, RDX); // nt
+        self.a.mov_rm(R9, R8, 24);
+        self.a.mov_rr(R10, RCX);
+        self.a.mov_rr(R11, RDX);
         self.a.mov_rr(RAX, R10);
         self.a.mul_r(R9);
         self.a.div_r(R11);
-        self.a.mov_rr(R12, RAX); // row0
+        self.a.mov_rr(R12, RAX);
         self.a.lea_rm(RAX, R10, 1);
         self.a.mul_r(R9);
         self.a.div_r(R11);
-        self.a.mov_rr(R13, RAX); // row1
+        self.a.mov_rr(R13, RAX);
         let lbl_mw_done = self.a.new_label();
         self.a.cmp_rr(R12, R13);
         self.a.jcc(Cc::Ge, lbl_mw_done);
 
         self.a.mov_rm(R14, R8, 32); // k
         self.a.mov_rm(R15, R8, 40); // n
-        // R12 = cur_row, R13 = end_row
         let lbl_row_loop = self.a.new_label();
         let lbl_k_loop = self.a.new_label();
         let lbl_k_next = self.a.new_label();
@@ -4083,73 +5481,95 @@ impl<'a> Compiler<'a> {
         let lbl_j1 = self.a.new_label();
 
         self.a.bind(lbl_row_loop);
-        // a_row = a_ptr + row * k * 8 -> RAX, c_row = c_ptr + row * n * 8 -> RBX
         self.a.mov_rr(RAX, R12);
         self.a.imul_rr(RAX, R14);
-        self.a.shl_ri(RAX, 3);
+        self.a.shl_ri(RAX, elem_shift);
         self.a.mov_rm(R9, R8, 0);
-        self.a.add_rr(R9, RAX); // R9 = a_row
+        self.a.add_rr(R9, RAX);
 
         self.a.mov_rr(RBX, R12);
         self.a.imul_rr(RBX, R15);
-        self.a.shl_ri(RBX, 3);
+        self.a.shl_ri(RBX, elem_shift);
         self.a.mov_rm(R10, R8, 16);
-        self.a.add_rr(R10, RBX); // R10 = c_row
+        self.a.add_rr(R10, RBX);
 
-        self.a.mov_rm(R11, R8, 8); // R11 = b_row (advances by n*8 each kk)
-        self.a.xor_r32(RCX); // kk = 0
+        self.a.mov_rm(R11, R8, 8);
+        self.a.xor_r32(RCX);
 
         self.a.bind(lbl_k_loop);
-        self.a.vbroadcastsd_m(4, R9, 0); // a[row, kk]
-        self.a.mov_rr(RSI, R10); // c_ptr
-        self.a.mov_rr(RDI, R11); // b_ptr
-        self.a.mov_rr(RDX, R15); // j remaining = n
+        if is_f32 {
+            self.a.vbroadcastss_m(4, R9, 0);
+        } else {
+            self.a.vbroadcastsd_m(4, R9, 0);
+        }
+        self.a.mov_rr(RSI, R10);
+        self.a.mov_rr(RDI, R11);
+        self.a.mov_rr(RDX, R15);
 
-        self.a.cmp_ri(RDX, 16);
+        self.a.cmp_ri(RDX, unroll_w);
         self.a.jcc(Cc::B, lbl_j4_chk);
         self.a.bind(lbl_j16);
         for u in 0..4i32 {
             let off = u * 32;
-            self.a.vmovupd_load(u as u8, MemBase::Reg(RSI), off);
-            self.a
-                .vfma231_rm(u as u8, 4, MemBase::Reg(RDI), off, true);
-            self.a.vmovupd_store(MemBase::Reg(RSI), off, u as u8);
+            if is_f32 {
+                self.a.vmovups_load(u as u8, MemBase::Reg(RSI), off);
+                self.a
+                    .vfma231ps_rm(u as u8, 4, MemBase::Reg(RDI), off, true);
+                self.a.vmovups_store(MemBase::Reg(RSI), off, u as u8);
+            } else {
+                self.a.vmovupd_load(u as u8, MemBase::Reg(RSI), off);
+                self.a
+                    .vfma231_rm(u as u8, 4, MemBase::Reg(RDI), off, true);
+                self.a.vmovupd_store(MemBase::Reg(RSI), off, u as u8);
+            }
         }
         self.a.add_ri(RSI, 128);
         self.a.add_ri(RDI, 128);
-        self.a.sub_ri(RDX, 16);
-        self.a.cmp_ri(RDX, 16);
+        self.a.sub_ri(RDX, unroll_w);
+        self.a.cmp_ri(RDX, unroll_w);
         self.a.jcc(Cc::Ae, lbl_j16);
 
         self.a.bind(lbl_j4_chk);
-        self.a.cmp_ri(RDX, 4);
+        self.a.cmp_ri(RDX, lane_w);
         self.a.jcc(Cc::B, lbl_j1_chk);
         self.a.bind(lbl_j4);
-        self.a.vmovupd_load(0, MemBase::Reg(RSI), 0);
-        self.a.vfma231_rm(0, 4, MemBase::Reg(RDI), 0, true);
-        self.a.vmovupd_store(MemBase::Reg(RSI), 0, 0);
+        if is_f32 {
+            self.a.vmovups_load(0, MemBase::Reg(RSI), 0);
+            self.a.vfma231ps_rm(0, 4, MemBase::Reg(RDI), 0, true);
+            self.a.vmovups_store(MemBase::Reg(RSI), 0, 0);
+        } else {
+            self.a.vmovupd_load(0, MemBase::Reg(RSI), 0);
+            self.a.vfma231_rm(0, 4, MemBase::Reg(RDI), 0, true);
+            self.a.vmovupd_store(MemBase::Reg(RSI), 0, 0);
+        }
         self.a.add_ri(RSI, 32);
         self.a.add_ri(RDI, 32);
-        self.a.sub_ri(RDX, 4);
-        self.a.cmp_ri(RDX, 4);
+        self.a.sub_ri(RDX, lane_w);
+        self.a.cmp_ri(RDX, lane_w);
         self.a.jcc(Cc::Ae, lbl_j4);
 
         self.a.bind(lbl_j1_chk);
         self.a.test_rr(RDX, RDX);
         self.a.jcc(Cc::E, lbl_k_next);
         self.a.bind(lbl_j1);
-        self.a.vmovsd_load(0, MemBase::Reg(RSI), 0);
-        self.a.vfma231_rm(0, 4, MemBase::Reg(RDI), 0, false);
-        self.a.vmovsd_store(MemBase::Reg(RSI), 0, 0);
-        self.a.add_ri(RSI, 8);
-        self.a.add_ri(RDI, 8);
+        if is_f32 {
+            self.a.vmovss_load(0, MemBase::Reg(RSI), 0);
+            self.a.vfma231ps_rm(0, 4, MemBase::Reg(RDI), 0, false);
+            self.a.vmovss_store(MemBase::Reg(RSI), 0, 0);
+        } else {
+            self.a.vmovsd_load(0, MemBase::Reg(RSI), 0);
+            self.a.vfma231_rm(0, 4, MemBase::Reg(RDI), 0, false);
+            self.a.vmovsd_store(MemBase::Reg(RSI), 0, 0);
+        }
+        self.a.add_ri(RSI, elem_bytes);
+        self.a.add_ri(RDI, elem_bytes);
         self.a.dec_r(RDX);
         self.a.jcc(Cc::Ne, lbl_j1);
 
         self.a.bind(lbl_k_next);
-        self.a.add_ri(R9, 8);
+        self.a.add_ri(R9, elem_bytes);
         self.a.mov_rr(RAX, R15);
-        self.a.shl_ri(RAX, 3);
+        self.a.shl_ri(RAX, elem_shift);
         self.a.add_rr(R11, RAX);
         self.a.inc_r(RCX);
         self.a.cmp_rr(RCX, R14);
@@ -4170,8 +5590,8 @@ impl<'a> Compiler<'a> {
         self.a.pop(RBX);
         self.a.ret();
 
-        // 8. __rt_matmul(rcx=a, rdx=b, r8=m, r9=k, [rsp+32]=n) -> rax=c
-        self.a.bind(self.rt.matmul);
+        // main(rcx=a, rdx=b, r8=m, r9=k, [rsp+32]=n) -> rax=c
+        self.a.bind(main_lbl);
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.push(RDI);
@@ -4180,14 +5600,12 @@ impl<'a> Compiler<'a> {
         self.a.push(R14);
         self.a.push(R15);
         self.a.sub_ri(RSP, 224); // (1 + 7)*8 + 224 = 288 (% 16 == 0)
-        // Caller stack arg n is at [rsp + 288 + 32] = [rsp + 320] (Wait: pushes=7 -> 56 + 224 = 280; +8 ret = 288 -> +32 = 320!)
         self.a.mov_rr(R12, RCX); // a_hdr
         self.a.mov_rr(R13, RDX); // b_hdr
         self.a.mov_rr(R14, R8); // m
         self.a.mov_rr(R15, R9); // k
         self.a.mov_rm(RBX, RSP, 320); // n
 
-        // Validate m, k, n >= 0 and a.len == m*k, b.len == k*n, m*n fits i64
         self.a.test_rr(R14, R14);
         self.a.jcc(Cc::S, self.rt.abort);
         self.a.test_rr(R15, R15);
@@ -4210,10 +5628,10 @@ impl<'a> Compiler<'a> {
         self.a.mov_rr(RCX, R14);
         self.a.imul_rr(RCX, RBX);
         self.a.jo(self.rt.abort);
-        self.a.mov_rr(RSI, RCX); // m * n
+        self.a.mov_rr(RSI, RCX);
         self.a.vxorpd_rr(0, 0, 0, false);
-        self.a.call_lbl(self.rt.alloc_vec);
-        self.a.mov_rr(RDI, RAX); // c_hdr
+        self.a.call_lbl(alloc_lbl);
+        self.a.mov_rr(RDI, RAX);
 
         let lbl_mm_ret = self.a.new_label();
         self.a.test_rr(RSI, RSI);
@@ -4221,14 +5639,13 @@ impl<'a> Compiler<'a> {
         self.a.test_rr(R15, R15);
         self.a.jcc(Cc::E, lbl_mm_ret);
 
-        // Compute work = m * k * n (saturate on overflow)
         self.a.mov_rr(RAX, R14);
         self.a.imul_rr(RAX, R15);
         self.a.imul_rr(RAX, RBX);
         let lbl_mm_gpu = self.a.new_label();
         let lbl_mm_cpu = self.a.new_label();
         self.a.jo(lbl_mm_gpu);
-        self.a.mov_ri64(RCX, GPU_MATMUL_THRESH as u64);
+        self.a.mov_ri64(RCX, gpu_thresh as u64);
         self.a.cmp_rr(RAX, RCX);
         self.a.jcc(Cc::Ge, lbl_mm_gpu);
         self.a.cmp_ri(RAX, 32_768);
@@ -4239,11 +5656,21 @@ impl<'a> Compiler<'a> {
         self.a.jcc(Cc::E, lbl_mm_gpu);
         self.a.jmp(lbl_mm_cpu);
 
-        // GPU tiled matmul
+        // GPU tiled / Tensor Core WMMA matmul
         self.a.bind(lbl_mm_gpu);
         self.a.call_lbl(self.rt.cuda_init);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, lbl_mm_cpu);
+        self.emit_trace_mm(
+            if is_f32 {
+                self.rt.t_gpu_wmma
+            } else {
+                self.rt.t_gpu_fp64
+            },
+            R14,
+            R15,
+            RBX,
+        );
         self.a.mov_rr(RCX, R12);
         self.a.mov_ri32(RDX, 1);
         self.a.call_lbl(self.rt.vec_ensure_dev);
@@ -4251,7 +5678,7 @@ impl<'a> Compiler<'a> {
         self.a.mov_ri32(RDX, 1);
         self.a.call_lbl(self.rt.vec_ensure_dev);
         self.a.mov_rr(RCX, RDI);
-        self.a.xor_r32(RDX); // alloc c on dev only, k_matmul overwrites all m*n!
+        self.a.xor_r32(RDX);
         self.a.call_lbl(self.rt.vec_ensure_dev);
 
         self.a.mov_rm(RAX, R12, VEC_DEV_PTR);
@@ -4260,28 +5687,46 @@ impl<'a> Compiler<'a> {
         self.a.mov_mr(RSP, 72, RAX);
         self.a.mov_rm(RAX, RDI, VEC_DEV_PTR);
         self.a.mov_mr(RSP, 80, RAX);
-        self.a.mov_mr(RSP, 88, R14); // m
-        self.a.mov_mr(RSP, 96, R15); // k
-        self.a.mov_mr(RSP, 104, RBX); // n
+        self.a.mov_mr(RSP, 88, R14);
+        self.a.mov_mr(RSP, 96, R15);
+        self.a.mov_mr(RSP, 104, RBX);
         for p in 0..6 {
             self.a.lea_rm(RAX, RSP, 64 + p * 8);
             self.a.mov_mr(RSP, 112 + p * 8, RAX);
         }
-        // gridDimX = (n + 15) / 16, gridDimY = (m + 15) / 16, block = 16x16
-        self.a.lea_rm(RAX, RBX, 15);
-        self.a.xor_r32(RDX);
-        self.a.mov_ri32(RCX, 16);
-        self.a.div_r(RCX);
-        self.a.mov_rr(RSI, RAX); // gx
-        self.a.lea_rm(RAX, R14, 15);
-        self.a.xor_r32(RDX);
-        self.a.div_r(RCX); // gy
+        if is_f32 {
+            // k_matmul32: 64x64 CTA tile, block = (128, 1) TF32 Tensor Core WMMA
+            self.a.lea_rm(RAX, RBX, 63);
+            self.a.xor_r32(RDX);
+            self.a.mov_ri32(RCX, 64);
+            self.a.div_r(RCX);
+            self.a.mov_rr(RSI, RAX); // gx
+            self.a.lea_rm(RAX, R14, 63);
+            self.a.xor_r32(RDX);
+            self.a.div_r(RCX); // gy
 
-        self.a.mov_r_rip(RCX, Target::Data(DATA_CUDA_K_MATMUL));
-        self.a.mov_rr(RDX, RSI);
-        self.a.mov_rr(R8, RAX);
-        self.a.mov_ri32(R9, 16);
-        self.a.mov_mi32(RSP, 32, 16);
+            self.a.mov_r_rip(RCX, Target::Data(DATA_CUDA_K_MATMUL32));
+            self.a.mov_rr(RDX, RSI);
+            self.a.mov_rr(R8, RAX);
+            self.a.mov_ri32(R9, 128);
+            self.a.mov_mi32(RSP, 32, 1);
+        } else {
+            // k_matmul: 16x16 CTA tile, block = (16, 16) FP64
+            self.a.lea_rm(RAX, RBX, 15);
+            self.a.xor_r32(RDX);
+            self.a.mov_ri32(RCX, 16);
+            self.a.div_r(RCX);
+            self.a.mov_rr(RSI, RAX);
+            self.a.lea_rm(RAX, R14, 15);
+            self.a.xor_r32(RDX);
+            self.a.div_r(RCX);
+
+            self.a.mov_r_rip(RCX, Target::Data(DATA_CUDA_K_MATMUL));
+            self.a.mov_rr(RDX, RSI);
+            self.a.mov_rr(R8, RAX);
+            self.a.mov_ri32(R9, 16);
+            self.a.mov_mi32(RSP, 32, 16);
+        }
         self.a.lea_rm(RAX, RSP, 112);
         self.a.mov_mr(RSP, 40, RAX);
         self.a.call_lbl(self.rt.cuda_launch);
@@ -4313,14 +5758,34 @@ impl<'a> Compiler<'a> {
         self.a.cmp_ri(RAX, MT_MATMUL_THRESH as i32);
         self.a.jcc(Cc::Ge, lbl_mm_mt);
 
+        self.emit_trace_mm(
+            if is_f32 {
+                self.rt.t_st_fp32
+            } else {
+                self.rt.t_st_fp64
+            },
+            R14,
+            R15,
+            RBX,
+        );
         self.a.xor_r32(RCX);
         self.a.mov_ri32(RDX, 1);
         self.a.lea_rm(R8, RSP, 64);
-        self.a.call_lbl(self.rt.matmul_worker);
+        self.a.call_lbl(worker_lbl);
         self.a.jmp(lbl_mm_ret);
 
         self.a.bind(lbl_mm_mt);
-        self.a.lea_lbl(RCX, self.rt.matmul_worker);
+        self.emit_trace_mm(
+            if is_f32 {
+                self.rt.t_mt_fp32
+            } else {
+                self.rt.t_mt_fp64
+            },
+            R14,
+            R15,
+            RBX,
+        );
+        self.a.lea_lbl(RCX, worker_lbl);
         self.a.lea_rm(RDX, RSP, 64);
         self.a.call_lbl(self.rt.pool_run);
 
@@ -4380,8 +5845,8 @@ impl<'a> Compiler<'a> {
         self.a.push(RBX);
         self.a.push(RSI);
         self.a.sub_ri(RSP, 56);
-        self.a.mov_rm(RBX, RCX, 0);
-        self.a.lea_rm(RSI, RCX, 8);
+        self.a.mov_rm(RBX, RCX, STR_LEN);
+        self.a.lea_rm(RSI, RCX, STR_DATA);
         self.a.mov_ri32(RCX, NS_PRINT);
         self.a.call_lbl(self.rt.spin_ns);
         let lbl_pstr_nl = self.a.new_label();
@@ -4414,20 +5879,21 @@ impl<'a> Compiler<'a> {
         self.a.push(R12);
         self.a.push(R13);
         self.a.sub_ri(RSP, 32);
-        self.a.mov_rm(R12, RCX, 0);
-        self.a.mov_rm(R13, RDX, 0);
-        self.a.lea_rm(RSI, RCX, 8);
-        self.a.lea_rm(RDI, RDX, 8);
+        self.a.mov_rm(R12, RCX, STR_LEN);
+        self.a.mov_rm(R13, RDX, STR_LEN);
+        self.a.lea_rm(RSI, RCX, STR_DATA);
+        self.a.lea_rm(RDI, RDX, STR_DATA);
         self.a.mov_rr(RBX, R12);
         self.a.add_rr(RBX, R13);
         self.a.call_iat(Import::GetProcessHeap);
         self.a.mov_rr(RCX, RAX);
         self.a.xor_r32(RDX);
-        self.a.lea_rm(R8, RBX, 8);
+        self.a.lea_rm(R8, RBX, STR_DATA);
         self.a.call_iat(Import::HeapAlloc);
         self.a.test_rr(RAX, RAX);
         self.a.jcc(Cc::E, self.rt.abort);
-        self.a.mov_mr(RAX, 0, RBX);
+        self.a.mov_mr(RAX, STR_LEN, RBX);
+        self.a.mov_mi32(RAX, STR_RC, 1);
         let lbl_cat_spin = self.a.new_label();
         let lbl_cat_outer = self.a.new_label();
         let lbl_cat_inner = self.a.new_label();
@@ -4464,7 +5930,7 @@ impl<'a> Compiler<'a> {
             0,
         );
         self.a.bind(lbl_cat_store);
-        self.a.lea_rm(RDX, RAX, 8);
+        self.a.lea_rm(RDX, RAX, STR_DATA);
         self.a.add_rr(RDX, R9);
         self.a.mov_mb_reg8(RDX, 0, RCX);
         self.a.inc_r(R9);
@@ -4499,8 +5965,8 @@ impl<'a> Compiler<'a> {
         self.a.jcc(Cc::Ne, lbl_eq_spin);
         self.a.test_rr(R8, R8);
         self.a.jcc(Cc::E, lbl_eq_true);
-        self.a.add_ri(RCX, 8);
-        self.a.add_ri(RDX, 8);
+        self.a.add_ri(RCX, STR_DATA);
+        self.a.add_ri(RDX, STR_DATA);
         self.a.bind(lbl_eq_loop);
         self.a.movzx_r64_mb(R9, MemBase::Reg(RCX), 0);
         self.a.movzx_r64_mb(R10, MemBase::Reg(RDX), 0);
@@ -4777,7 +6243,20 @@ impl Asm {
     }
 }
 
-pub fn compile(prog: &TypedProgram) -> Result<Vec<u8>, String> {
+pub fn dump_ptx(prog: &TypedProgram) -> String {
+    let mut plans = Vec::new();
+    collect_plans_stmts(&prog.stmts, &mut plans);
+    for f in &prog.fns {
+        collect_plans_stmts(&f.body, &mut plans);
+    }
+    let mut ptx_src = ptx::emit_ptx_module(&plans);
+    if ptx_src.ends_with('\0') {
+        ptx_src.pop();
+    }
+    ptx_src
+}
+
+pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, String> {
     let mut plans = Vec::new();
     collect_plans_stmts(&prog.stmts, &mut plans);
     for f in &prog.fns {
@@ -4795,12 +6274,24 @@ pub fn compile(prog: &TypedProgram) -> Result<Vec<u8>, String> {
         abort: a.new_label(),
         spin_ns: a.new_label(),
         alloc_vec: a.new_label(),
+        alloc_vec32: a.new_label(),
+        retain_str: a.new_label(),
+        release_str: a.new_label(),
+        retain_vec: a.new_label(),
+        release_vec: a.new_label(),
+        trace_tier: a.new_label(),
         sum: a.new_label(),
         sum_worker: a.new_label(),
+        sum32: a.new_label(),
+        sum32_worker: a.new_label(),
         dot: a.new_label(),
         dot_worker: a.new_label(),
+        dot32: a.new_label(),
+        dot32_worker: a.new_label(),
         matmul: a.new_label(),
         matmul_worker: a.new_label(),
+        matmul32: a.new_label(),
+        matmul32_worker: a.new_label(),
         print_str: a.new_label(),
         print_num: a.new_label(),
         str_concat: a.new_label(),
@@ -4818,8 +6309,15 @@ pub fn compile(prog: &TypedProgram) -> Result<Vec<u8>, String> {
         sin_ymm: a.new_label(),
         cos_ymm: a.new_label(),
         sincos_ymm: a.new_label(),
+        exp_ymm_f32: a.new_label(),
+        log_ymm_f32: a.new_label(),
+        sin_ymm_f32: a.new_label(),
+        cos_ymm_f32: a.new_label(),
+        sincos_ymm_f32: a.new_label(),
         abs_mask: a.intern_f64_bits(0x7FFF_FFFF_FFFF_FFFF),
         neg_mask: a.intern_f64_bits(0x8000_0000_0000_0000),
+        abs_mask_f32: a.intern_f32_bits(0x7FFF_FFFF),
+        neg_mask_f32: a.intern_f32_bits(0x8000_0000),
         one: a.intern_f64(1.0),
         c_10: a.intern_f64(10.0),
         c_1e15: a.intern_f64(1e15),
@@ -4829,7 +6327,6 @@ pub fn compile(prog: &TypedProgram) -> Result<Vec<u8>, String> {
         s_zero: a.intern_raw(b"0\n"),
         c_half: a.intern_f64(0.5),
         c_n_half: a.intern_f64(-0.5),
-        c_two: a.intern_f64(2.0),
         c_qnan: a.intern_f64_bits(0x7FF8_0000_0000_0000),
         c_pinf: a.intern_f64(f64::INFINITY),
         c_ninf: a.intern_f64(f64::NEG_INFINITY),
@@ -4851,18 +6348,50 @@ pub fn compile(prog: &TypedProgram) -> Result<Vec<u8>, String> {
         c_pio2_1: a.intern_f64_bits(0x3FF9_21FB_5440_0000),
         c_pio2_2: a.intern_f64_bits(0x3DD0_B461_1A60_0000),
         c_pio2_3: a.intern_f64_bits(0x3B93_198A_2E03_7073),
+        f32_one: a.intern_f32(1.0),
+        f32_half: a.intern_f32(0.5),
+        f32_two: a.intern_f32(2.0),
+        f32_qnan: a.intern_f32_bits(0x7FC0_0000),
+        f32_pinf: a.intern_f32(f32::INFINITY),
+        f32_ninf: a.intern_f32(f32::NEG_INFINITY),
+        f32_inv_ln2: a.intern_f32(std::f32::consts::LOG2_E),
+        f32_ln2_hi: a.intern_f32(0.693145751953125_f32),
+        f32_ln2_lo: a.intern_f32(1.428606765330187e-6_f32),
+        f32_exp_ovf: a.intern_f32(88.722839_f32),
+        f32_exp_udf: a.intern_f32(-103.27893_f32),
+        f32_i127: a.intern_f32_bits(127),
+        f32_i1: a.intern_f32_bits(1),
+        f32_min_pos: a.intern_f32(f32::MIN_POSITIVE),
+        f32_two24: a.intern_f32((1u32 << 24) as f32),
+        f32_mant_mask: a.intern_f32_bits(0x007F_FFFF),
+        f32_sqrt2: a.intern_f32(std::f32::consts::SQRT_2),
+        f32_n24: a.intern_f32(-24.0),
+        f32_inv_pio2: a.intern_f32(std::f32::consts::FRAC_2_PI),
+        f32_pio2_1: a.intern_f32(1.5703125_f32),
+        f32_pio2_2: a.intern_f32(4.837512969970703e-4_f32),
+        f32_pio2_3: a.intern_f32(7.549789948768648e-8_f32),
         s_nvcuda: a.intern_raw(b"nvcuda.dll\0"),
         s_cu_names: cu_names,
         s_ptx_src: a.intern_raw(ptx_src.as_bytes()),
         s_k_dot: a.intern_raw(b"k_dot\0"),
         s_k_sum: a.intern_raw(b"k_sum\0"),
         s_k_matmul: a.intern_raw(b"k_matmul\0"),
+        s_k_dot32: a.intern_raw(b"k_dot32\0"),
+        s_k_sum32: a.intern_raw(b"k_sum32\0"),
+        s_k_matmul32: a.intern_raw(b"k_matmul32\0"),
+        t_gpu_fp64: a.intern_raw(b"GPU-PTX-FP64\0"),
+        t_gpu_fp32: a.intern_raw(b"GPU-PTX-FP32\0"),
+        t_gpu_wmma: a.intern_raw(b"GPU-PTX-WMMA\0"),
+        t_mt_fp64: a.intern_raw(b"CPU-MT-AVX2-FP64\0"),
+        t_mt_fp32: a.intern_raw(b"CPU-MT-AVX2-FP32\0"),
+        t_st_fp64: a.intern_raw(b"CPU-ST-AVX2-FP64\0"),
+        t_st_fp32: a.intern_raw(b"CPU-ST-AVX2-FP32\0"),
     };
-    let _ = rt.c_two;
 
     let fn_labels: Vec<Label> = (0..prog.fns.len()).map(|_| a.new_label()).collect();
     let compiler = Compiler {
         prog,
+        opts,
         a,
         rt,
         fn_labels,
@@ -4872,13 +6401,35 @@ pub fn compile(prog: &TypedProgram) -> Result<Vec<u8>, String> {
         var_base_off: 0,
         extra_loop_base: 0,
         eval_base: 0,
-        call_arg_base: 0,
         vec_plan_base: 0,
         xmm_map: Vec::new(),
         gpr_loop_map: Vec::new(),
+        scopes: Vec::new(),
         fn_epilogue: None,
     };
     compiler.emit_program()
+}
+
+fn collect_let_vars(stmts: &[TypedStmt], out: &mut std::collections::HashSet<VarId>) {
+    for s in stmts {
+        match s {
+            TypedStmt::Let { var, .. } => {
+                out.insert(*var);
+            }
+            TypedStmt::For { body, .. } | TypedStmt::While { body, .. } => {
+                collect_let_vars(body, out);
+            }
+            TypedStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_let_vars(then_body, out);
+                collect_let_vars(else_body, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_plans_stmts<'a>(stmts: &'a [TypedStmt], out: &mut Vec<&'a VecPlan>) {
@@ -4947,9 +6498,10 @@ fn fn_touches_non_math(f: &TypedFn) -> bool {
 fn stmts_has_str_or_print(stmts: &[TypedStmt]) -> bool {
     stmts.iter().any(|s| match s {
         TypedStmt::Print(_) => true,
-        TypedStmt::Assign { value, .. } | TypedStmt::Expr(value) | TypedStmt::Return(Some(value)) => {
-            value.ty == Type::Str || expr_has_str(value)
-        }
+        TypedStmt::Let { value, .. }
+        | TypedStmt::Assign { value, .. }
+        | TypedStmt::Expr(value)
+        | TypedStmt::Return(Some(value)) => value.ty == Type::Str || expr_has_str(value),
         TypedStmt::IndexAssign { index, value, .. } => expr_has_str(index) || expr_has_str(value),
         TypedStmt::For { body, .. } | TypedStmt::While { body, .. } => stmts_has_str_or_print(body),
         TypedStmt::If {
@@ -5010,7 +6562,7 @@ fn pure_reg_depth(e: &TypedExpr) -> Option<usize> {
             }
             Builtin::Len
                 if args.len() == 1
-                    && args[0].ty == Type::Vec
+                    && args[0].ty.is_vec()
                     && matches!(args[0].kind, TypedExprKind::Var(_)) =>
             {
                 Some(1)
@@ -5059,7 +6611,8 @@ fn expr_eval_depth(e: &TypedExpr) -> usize {
 
 fn stmt_eval_depth(s: &TypedStmt) -> usize {
     match s {
-        TypedStmt::Assign { value, .. }
+        TypedStmt::Let { value, .. }
+        | TypedStmt::Assign { value, .. }
         | TypedStmt::Print(value)
         | TypedStmt::Expr(value)
         | TypedStmt::Return(Some(value)) => expr_eval_depth(value),
@@ -5080,7 +6633,14 @@ fn stmt_eval_depth(s: &TypedStmt) -> usize {
         } => expr_eval_depth(cond)
             .max(then_body.iter().map(stmt_eval_depth).max().unwrap_or(0))
             .max(else_body.iter().map(stmt_eval_depth).max().unwrap_or(0)),
-        TypedStmt::VoidCall { args, .. } => args.iter().map(expr_eval_depth).max().unwrap_or(0),
+        TypedStmt::VoidCall { args, .. } => {
+            2 + args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| i + expr_eval_depth(a))
+                .max()
+                .unwrap_or(0)
+        }
         TypedStmt::VecLoop(plan) => expr_eval_depth(&plan.start)
             .max(expr_eval_depth(&plan.end))
             .max(
@@ -5137,7 +6697,8 @@ fn expr_max_call_args(e: &TypedExpr) -> usize {
 
 fn stmt_max_call_args(s: &TypedStmt) -> usize {
     match s {
-        TypedStmt::Assign { value, .. }
+        TypedStmt::Let { value, .. }
+        | TypedStmt::Assign { value, .. }
         | TypedStmt::Print(value)
         | TypedStmt::Expr(value)
         | TypedStmt::Return(Some(value)) => expr_max_call_args(value),
@@ -5246,7 +6807,7 @@ fn count_expr_vars(e: &TypedExpr, out: &mut HashMap<VarId, usize>) {
 
 fn count_stmt_vars(s: &TypedStmt, out: &mut HashMap<VarId, usize>) {
     match s {
-        TypedStmt::Assign { var, value } => {
+        TypedStmt::Let { var, value } | TypedStmt::Assign { var, value } => {
             *out.entry(*var).or_default() += 1;
             count_expr_vars(value, out);
         }
@@ -5368,6 +6929,7 @@ mod tests {
                 },
             ],
             scalars: vec![],
+            is_f32: false,
             kind: VecLoopKind::ReduceSum {
                 acc: VarId(2),
                 term: VecExpr::Binary {
@@ -5377,17 +6939,20 @@ mod tests {
                 },
             },
         };
-        let exe = compile(&TypedProgram {
+        let prog = TypedProgram {
             fns: vec![],
             vars,
             stmts: vec![TypedStmt::VecLoop(plan)],
-        })
-        .unwrap();
+        };
+        let ptx = dump_ptx(&prog);
+        assert!(ptx.contains("k_vp_0") && ptx.contains("k_matmul32") && !ptx.ends_with('\0'));
+        let exe = compile(&prog, CompileOptions { trace_tier: true }).unwrap();
         assert_eq!(&exe[0..2], b"MZ");
         assert!(exe.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]));
         assert!(exe
             .windows(4)
             .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 2 && (w[2] & 0x84) == 0x84 && w[3] == 0xB8));
         assert!(exe.windows(6).any(|w| w == b"k_vp_0"));
+        assert!(exe.windows(12).any(|w| w == b"GPU-PTX-WMMA"));
     }
 }

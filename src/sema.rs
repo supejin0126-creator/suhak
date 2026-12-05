@@ -62,6 +62,7 @@ fn ty_name(ty: Type) -> &'static str {
     match ty {
         Type::Num => "num",
         Type::Vec => "vec",
+        Type::Vec32 => "vec32",
         Type::Str => "str",
     }
 }
@@ -305,7 +306,7 @@ impl<'a> Sema<'a> {
             Stmt::Let { name, value } => {
                 let value = self.check_expr(ctx, value)?;
                 let var = ctx.define_var(name.clone(), value.ty, false);
-                Ok(TypedStmt::Assign { var, value })
+                Ok(TypedStmt::Let { var, value })
             }
             Stmt::Assign { name, value, span } => {
                 let Some(info) = ctx.lookup(name).cloned() else {
@@ -354,7 +355,7 @@ impl<'a> Sema<'a> {
                         &format!("undefined variable '{target}'"),
                     )));
                 };
-                if info.ty != Type::Vec {
+                if !info.ty.is_vec() {
                     return Err(SemaErr::Fatal(err(
                         *span,
                         &format!("cannot index {} variable '{target}'", ty_name(info.ty)),
@@ -549,7 +550,13 @@ impl<'a> Sema<'a> {
                 }
             }
             ExprKind::Index { target, index } => {
-                let target_t = self.expect_type(ctx, target, Type::Vec, "index target")?;
+                let target_t = self.check_expr(ctx, target)?;
+                if !target_t.ty.is_vec() {
+                    return Err(SemaErr::Fatal(err(
+                        target.span,
+                        &format!("index target must be vec or vec32, got {}", ty_name(target_t.ty)),
+                    )));
+                }
                 let index_t = self.expect_type(ctx, index, Type::Num, "vector index")?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::Index {
@@ -674,21 +681,26 @@ impl<'a> Sema<'a> {
             )));
         }
 
-        if op == Builtin::Matmul {
+        if matches!(op, Builtin::Matmul | Builtin::Matmul32) {
             if args.len() != 3 && args.len() != 5 {
                 return Err(SemaErr::Fatal(err(
                     span,
-                    &format!("matmul expects 3 or 5 arguments, got {}", args.len()),
+                    &format!("{name} expects 3 or 5 arguments, got {}", args.len()),
                 )));
             }
+            let vec_ty = if op == Builtin::Matmul32 {
+                Type::Vec32
+            } else {
+                Type::Vec
+            };
             let mut typed_args = Vec::with_capacity(5);
             for (i, arg) in args.iter().enumerate() {
-                let expected = if i < 2 { Type::Vec } else { Type::Num };
+                let expected = if i < 2 { vec_ty } else { Type::Num };
                 typed_args.push(self.expect_type(
                     ctx,
                     arg,
                     expected,
-                    &format!("matmul argument {}", i + 1),
+                    &format!("{name} argument {}", i + 1),
                 )?);
             }
             if typed_args.len() == 3 {
@@ -701,7 +713,7 @@ impl<'a> Sema<'a> {
                     op,
                     args: typed_args,
                 },
-                ty: Type::Vec,
+                ty: vec_ty,
             });
         }
 
@@ -715,10 +727,10 @@ impl<'a> Sema<'a> {
             | Builtin::Log
             | Builtin::Sum
             | Builtin::Len => (1, 1),
-            Builtin::Vec => (1, 2),
+            Builtin::Vec | Builtin::Vec32 => (1, 2),
             Builtin::Min | Builtin::Max | Builtin::Dot => (2, 2),
             Builtin::Fma => (3, 3),
-            Builtin::Matmul | Builtin::Print => unreachable!(),
+            Builtin::Matmul | Builtin::Matmul32 | Builtin::Print => unreachable!(),
         };
         if args.len() < min_arity || args.len() > max_arity {
             let expected = if min_arity == max_arity {
@@ -736,8 +748,8 @@ impl<'a> Sema<'a> {
         for (i, arg) in args.iter().enumerate() {
             let t = self.check_expr(ctx, arg)?;
             let ok = match op {
-                Builtin::Dot | Builtin::Sum => t.ty == Type::Vec,
-                Builtin::Len => matches!(t.ty, Type::Vec | Type::Str),
+                Builtin::Dot | Builtin::Sum => t.ty.is_vec(),
+                Builtin::Len => t.ty.is_vec() || t.ty == Type::Str,
                 _ => t.ty == Type::Num,
             };
             if !ok {
@@ -751,6 +763,17 @@ impl<'a> Sema<'a> {
                 )));
             }
             typed_args.push(t);
+        }
+
+        if op == Builtin::Dot && typed_args[0].ty != typed_args[1].ty {
+            return Err(SemaErr::Fatal(err(
+                span,
+                &format!(
+                    "dot arguments must have matching vector type, got {} and {}",
+                    ty_name(typed_args[0].ty),
+                    ty_name(typed_args[1].ty)
+                ),
+            )));
         }
 
         if op == Builtin::Fma {
@@ -768,10 +791,10 @@ impl<'a> Sema<'a> {
             });
         }
 
-        let ty = if op == Builtin::Vec {
-            Type::Vec
-        } else {
-            Type::Num
+        let ty = match op {
+            Builtin::Vec => Type::Vec,
+            Builtin::Vec32 => Type::Vec32,
+            _ => Type::Num,
         };
         Ok(TypedExpr {
             kind: TypedExprKind::Builtin {
@@ -870,10 +893,21 @@ let a = vec(4, 1.0)
 let b = vec(4, 2.0)
 let c = matmul(a, b, 2)
 let d = matmul(a, b, 2, 2, 1)
-print(sin(0) + cos(0) + exp(0) + log(1) + len(c) + len(d))
+let a32 = vec32(4, 1.0)
+let b32 = vec32(4)
+let c32 = matmul32(a32, b32, 2)
+let d32 = matmul32(a32, b32, 2, 2, 1)
+b32[0] = a32[0] + 1.0
+print(sin(0) + cos(0) + exp(0) + log(1) + len(c) + len(d) + len(c32) + len(d32) + sum(c32) + dot(a32, b32))
 "#;
         let tp = check(&parse(src).unwrap()).unwrap();
-        assert_eq!(tp.vars.len(), 4);
+        assert_eq!(tp.vars.len(), 8);
+        assert!(matches!(tp.stmts[0], TypedStmt::Let { .. }));
+        assert!(check(&parse("let a = vec(4)\nlet b = vec32(4)\nprint(dot(a, b))").unwrap()).is_err());
+        assert!(check(&parse("let a = vec32(4)\nlet c = matmul(a, a, 2)").unwrap()).is_err());
+        assert!(check(&parse("let a = vec(4)\nlet c = matmul32(a, a, 2)").unwrap()).is_err());
+        assert!(check(&parse("let a = vec32(4)\nprint(a)").unwrap()).is_err());
+        assert!(check(&parse("let a = vec(4)\na = vec32(4)").unwrap()).is_err());
     }
 
     #[test]

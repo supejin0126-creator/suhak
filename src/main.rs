@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "usage:\n  suhak build <in.math> [-o <out.exe>]\n  suhak run <in.math>";
+use crate::ast::CompileOptions;
+
+const USAGE: &str = "usage:\n  suhak build <in.math> [-o <out.exe>] [--dump-ir] [--dump-ptx] [--trace-tier]\n  suhak run <in.math> [--dump-ir] [--dump-ptx] [--trace-tier]";
 
 struct TempFile(PathBuf);
 
@@ -23,36 +25,73 @@ impl Drop for TempFile {
     }
 }
 
-fn compile_file(path: &Path) -> Result<Vec<u8>, String> {
+#[derive(Default)]
+struct ParsedArgs {
+    input: PathBuf,
+    output: Option<PathBuf>,
+    dump_ir: bool,
+    dump_ptx: bool,
+    opts: CompileOptions,
+}
+
+fn parse_args(args: &[String], allow_output: bool) -> Result<ParsedArgs, String> {
+    let mut parsed = ParsedArgs::default();
+    let mut has_input = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" if allow_output => {
+                i += 1;
+                if i >= args.len() || parsed.output.is_some() {
+                    return Err(USAGE.into());
+                }
+                parsed.output = Some(PathBuf::from(&args[i]));
+            }
+            "--dump-ir" => parsed.dump_ir = true,
+            "--dump-ptx" => parsed.dump_ptx = true,
+            "--trace-tier" => parsed.opts.trace_tier = true,
+            s if s.starts_with('-') || has_input => return Err(USAGE.into()),
+            s => {
+                parsed.input = PathBuf::from(s);
+                has_input = true;
+            }
+        }
+        i += 1;
+    }
+    if !has_input {
+        return Err(USAGE.into());
+    }
+    Ok(parsed)
+}
+
+fn compile_file(parsed: &ParsedArgs) -> Result<Vec<u8>, String> {
+    let path: &Path = &parsed.input;
     let src =
         fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let ast = parser::parse(&src)?;
     let typed = sema::check(&ast)?;
     let optimized = opt::optimize(typed);
-    codegen::compile(&optimized)
+    if parsed.dump_ir {
+        eprint!("{}", ast::dump_ir(&optimized));
+    }
+    if parsed.dump_ptx {
+        let ptx = codegen::dump_ptx(&optimized);
+        if ptx.ends_with('\n') {
+            eprint!("{ptx}");
+        } else if !ptx.is_empty() {
+            eprintln!("{ptx}");
+        }
+    }
+    codegen::compile(&optimized, parsed.opts)
 }
 
 fn cmd_build(args: &[String]) -> Result<(), String> {
-    let mut input: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "-o" {
-            i += 1;
-            if i >= args.len() || output.is_some() {
-                return Err(USAGE.into());
-            }
-            output = Some(PathBuf::from(&args[i]));
-        } else if args[i].starts_with('-') || input.is_some() {
-            return Err(USAGE.into());
-        } else {
-            input = Some(PathBuf::from(&args[i]));
-        }
-        i += 1;
-    }
-    let in_path = input.ok_or_else(|| USAGE.to_string())?;
-    let out_path = output.unwrap_or_else(|| in_path.with_extension("exe"));
-    let exe = compile_file(&in_path)?;
+    let parsed = parse_args(args, true)?;
+    let out_path = parsed
+        .output
+        .clone()
+        .unwrap_or_else(|| parsed.input.with_extension("exe"));
+    let exe = compile_file(&parsed)?;
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -65,11 +104,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_run(args: &[String]) -> Result<i32, String> {
-    if args.len() != 1 || args[0].starts_with('-') {
-        return Err(USAGE.into());
-    }
-    let in_path = Path::new(&args[0]);
-    let exe = compile_file(in_path)?;
+    let parsed = parse_args(args, false)?;
+    let exe = compile_file(&parsed)?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
