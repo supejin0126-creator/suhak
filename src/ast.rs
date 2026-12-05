@@ -1,4 +1,11 @@
-//! Shared AST, TypedIR, and AVX2/CUDA vectorization plan for `suhak`.
+//! Shared AST, TypedIR, AVX2/CUDA vectorization plan, and IR dumper for `suhak`.
+
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompileOptions {
+    pub trace_tier: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
@@ -10,7 +17,18 @@ pub struct Span {
 pub enum Type {
     Num,
     Vec,
+    Vec32,
     Str,
+}
+
+impl Type {
+    pub fn is_vec(self) -> bool {
+        matches!(self, Self::Vec | Self::Vec32)
+    }
+
+    pub fn is_managed(self) -> bool {
+        matches!(self, Self::Vec | Self::Vec32 | Self::Str)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +53,7 @@ pub enum BinOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Vec,
+    Vec32,
     Sqrt,
     Abs,
     Min,
@@ -47,6 +66,7 @@ pub enum Builtin {
     Dot,
     Sum,
     Matmul,
+    Matmul32,
     Len,
     Clock,
     Print,
@@ -56,6 +76,7 @@ impl Builtin {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "vec" => Some(Self::Vec),
+            "vec32" => Some(Self::Vec32),
             "sqrt" => Some(Self::Sqrt),
             "abs" => Some(Self::Abs),
             "min" => Some(Self::Min),
@@ -68,6 +89,7 @@ impl Builtin {
             "dot" => Some(Self::Dot),
             "sum" => Some(Self::Sum),
             "matmul" => Some(Self::Matmul),
+            "matmul32" => Some(Self::Matmul32),
             "len" => Some(Self::Len),
             "clock" => Some(Self::Clock),
             "print" => Some(Self::Print),
@@ -205,6 +227,12 @@ pub struct TypedProgram {
 
 #[derive(Debug, Clone)]
 pub enum TypedStmt {
+    /// Lexical declaration scoped to its enclosing block (released on block exit if managed).
+    Let {
+        var: VarId,
+        value: TypedExpr,
+    },
+    /// Reassignment to an already-declared variable (releases old value after evaluating RHS).
     Assign {
         var: VarId,
         value: TypedExpr,
@@ -291,6 +319,7 @@ pub struct VecAccess {
 /// Vectorized execution plan for pure-math `for i in start..end` loops.
 /// `accesses` lists unique `(vec, base)` accesses (for `Elementwise`, `accesses[0]` is `dst`).
 /// `scalars` lists pure loop-invariant `Num` expressions evaluated once after `end > start` check.
+/// `is_f32` is true when all `accesses` are `Type::Vec32`, false when all are `Type::Vec`.
 #[derive(Debug, Clone)]
 pub struct VecPlan {
     pub start: TypedExpr,
@@ -298,6 +327,7 @@ pub struct VecPlan {
     pub accesses: Vec<VecAccess>,
     pub scalars: Vec<TypedExpr>,
     pub kind: VecLoopKind,
+    pub is_f32: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -346,4 +376,182 @@ pub enum VecExpr {
         b: Box<VecExpr>,
         c: Box<VecExpr>,
     },
+}
+
+// --- Human-readable IR dump (`--dump-ir`) ---
+
+pub fn dump_ir(prog: &TypedProgram) -> String {
+    let mut out = String::new();
+    for (i, f) in prog.fns.iter().enumerate() {
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("v{}:{:?}", p.0, f.vars[p.0 as usize].ty))
+            .collect();
+        let ret = match f.ret_ty {
+            Some(t) => format!("{t:?}"),
+            None => "Void".into(),
+        };
+        let _ = writeln!(out, "fn f{i}({}) -> {ret} {{", params.join(", "));
+        fmt_stmts(&mut out, &f.body, 1);
+        let _ = writeln!(out, "}}");
+    }
+    let _ = writeln!(out, "fn main() {{");
+    fmt_stmts(&mut out, &prog.stmts, 1);
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn fmt_stmts(out: &mut String, stmts: &[TypedStmt], indent: usize) {
+    let pad = "  ".repeat(indent);
+    for s in stmts {
+        match s {
+            TypedStmt::Let { var, value } => {
+                let _ = writeln!(out, "{pad}let v{}:{:?} = {}", var.0, value.ty, fmt_expr(value));
+            }
+            TypedStmt::Assign { var, value } => {
+                let _ = writeln!(out, "{pad}v{} = {}", var.0, fmt_expr(value));
+            }
+            TypedStmt::IndexAssign { vec, index, value } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}v{}[{}] = {}",
+                    vec.0,
+                    fmt_expr(index),
+                    fmt_expr(value)
+                );
+            }
+            TypedStmt::For {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}for v{} in {}..{} {{",
+                    var.0,
+                    fmt_expr(start),
+                    fmt_expr(end)
+                );
+                fmt_stmts(out, body, indent + 1);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            TypedStmt::While { cond, body } => {
+                let _ = writeln!(out, "{pad}while {} {{", fmt_expr(cond));
+                fmt_stmts(out, body, indent + 1);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            TypedStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = writeln!(out, "{pad}if {} {{", fmt_expr(cond));
+                fmt_stmts(out, then_body, indent + 1);
+                if else_body.is_empty() {
+                    let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    fmt_stmts(out, else_body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+            }
+            TypedStmt::Return(Some(e)) => {
+                let _ = writeln!(out, "{pad}return {}", fmt_expr(e));
+            }
+            TypedStmt::Return(None) => {
+                let _ = writeln!(out, "{pad}return");
+            }
+            TypedStmt::VoidCall { func, args } => {
+                let a: Vec<String> = args.iter().map(fmt_expr).collect();
+                let _ = writeln!(out, "{pad}f{}({})", func.0, a.join(", "));
+            }
+            TypedStmt::Print(e) => {
+                let _ = writeln!(out, "{pad}print({})", fmt_expr(e));
+            }
+            TypedStmt::Expr(e) => {
+                let _ = writeln!(out, "{pad}{}", fmt_expr(e));
+            }
+            TypedStmt::VecLoop(plan) => {
+                let prec = if plan.is_f32 { "f32" } else { "f64" };
+                let accs: Vec<String> = plan
+                    .accesses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| match &a.base {
+                        Some(b) => format!("a{i}=v{}[{}+i]", a.vec.0, fmt_expr(b)),
+                        None => format!("a{i}=v{}[i]", a.vec.0),
+                    })
+                    .collect();
+                let scs: Vec<String> = plan
+                    .scalars
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| format!("s{i}={}", fmt_expr(e)))
+                    .collect();
+                let body = match &plan.kind {
+                    VecLoopKind::Elementwise { expr } => {
+                        format!("Elementwise(a0 = {})", fmt_vexpr(expr))
+                    }
+                    VecLoopKind::ReduceSum { acc, term } => {
+                        format!("ReduceSum(v{} += {})", acc.0, fmt_vexpr(term))
+                    }
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}VecPlan<{prec}>({}..{}, vecs=[{}], scalars=[{}]) {{ {body} }}",
+                    fmt_expr(&plan.start),
+                    fmt_expr(&plan.end),
+                    accs.join(", "),
+                    scs.join(", "),
+                );
+            }
+        }
+    }
+}
+
+fn fmt_expr(e: &TypedExpr) -> String {
+    match &e.kind {
+        TypedExprKind::Num(v) => format!("{v}"),
+        TypedExprKind::Str(s) => format!("{s:?}"),
+        TypedExprKind::Var(id) => format!("v{}", id.0),
+        TypedExprKind::Index { target, index } => {
+            format!("{}[{}]", fmt_expr(target), fmt_expr(index))
+        }
+        TypedExprKind::Unary { op: UnOp::Neg, expr } => format!("(-{})", fmt_expr(expr)),
+        TypedExprKind::Binary { op, lhs, rhs } => {
+            format!("({} {op:?} {})", fmt_expr(lhs), fmt_expr(rhs))
+        }
+        TypedExprKind::Builtin { op, args } => {
+            let a: Vec<String> = args.iter().map(fmt_expr).collect();
+            format!("{op:?}({})", a.join(", "))
+        }
+        TypedExprKind::Fma { op, a, b, c } => {
+            format!("{op:?}({}, {}, {})", fmt_expr(a), fmt_expr(b), fmt_expr(c))
+        }
+        TypedExprKind::Call { func, args } => {
+            let a: Vec<String> = args.iter().map(fmt_expr).collect();
+            format!("f{}({})", func.0, a.join(", "))
+        }
+    }
+}
+
+fn fmt_vexpr(e: &VecExpr) -> String {
+    match e {
+        VecExpr::Const(v) => format!("{v}"),
+        VecExpr::VecElem(i) => format!("a{i}"),
+        VecExpr::Scalar(i) => format!("s{i}"),
+        VecExpr::Unary { op: UnOp::Neg, expr } => format!("(-{})", fmt_vexpr(expr)),
+        VecExpr::Binary { op, lhs, rhs } => {
+            format!("({} {op:?} {})", fmt_vexpr(lhs), fmt_vexpr(rhs))
+        }
+        VecExpr::Builtin { op, args } => {
+            let a: Vec<String> = args.iter().map(fmt_vexpr).collect();
+            format!("{op:?}({})", a.join(", "))
+        }
+        VecExpr::Fma { op, a, b, c } => {
+            format!("{op:?}({}, {}, {})", fmt_vexpr(a), fmt_vexpr(b), fmt_vexpr(c))
+        }
+    }
 }
