@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, Builtin, CompileOptions, FmaOp, FnId, Type, TypedExpr, TypedExprKind, TypedFn,
-    TypedProgram, TypedStmt, UnOp, VarId, VarInfo, VecBuiltin, VecExpr, VecLoopKind, VecPlan,
-    VecStore,
+    BinOp, Builtin, CompileOptions, FmaOp, FnId, Matmul32Mode, Type, TypedExpr, TypedExprKind,
+    TypedFn, TypedProgram, TypedStmt, UnOp, VarId, VarInfo, VecBuiltin, VecExpr, VecLoopKind,
+    VecPlan, VecStore,
 };
 use crate::pe::{self, Import};
 use crate::ptx;
@@ -47,6 +47,7 @@ const GPU_VEC_THRESH: i32 = 262_144;
 const GPU_TRIG_THRESH: i32 = 32_768;
 const GPU_MATMUL_THRESH: i64 = 4_000_000;
 const GPU_MATMUL32_THRESH: i64 = 1_000_000;
+const GPU_RAND_THRESH: i32 = 32_768;
 const GPU_RESIDENT_MIN_LEN: i32 = 4_096;
 const CUDA_SCRATCH_BLOCKS: usize = 256;
 
@@ -80,7 +81,16 @@ const DATA_CUDA_K_MATMUL: u32 = 488;
 const DATA_CUDA_K_DOT32: u32 = 496;
 const DATA_CUDA_K_SUM32: u32 = 504;
 const DATA_CUDA_K_MATMUL32: u32 = 512;
-const DATA_CUDA_VP_BASE: u32 = 520;
+const DATA_RNG_CTR: u32 = 520;
+const DATA_CUDA_K_RAND: u32 = 528;
+const DATA_CUDA_K_RANDN: u32 = 536;
+const DATA_CUDA_K_RAND32: u32 = 544;
+const DATA_CUDA_K_RANDN32: u32 = 552;
+const DATA_CUDA_K_TRANSPOSE: u32 = 560;
+const DATA_CUDA_K_TRANSPOSE32: u32 = 568;
+const DATA_CUDA_K_ARGMAX: u32 = 576;
+const DATA_CUDA_K_ARGMAX32: u32 = 584;
+const DATA_CUDA_VP_BASE: u32 = 592;
 
 // Indices into DATA_CUDA_API
 const CU_INIT: u32 = 0;
@@ -153,8 +163,29 @@ struct RtLabels {
     dot32_worker: Label,
     matmul: Label,
     matmul_worker: Label,
+    matmul_into: Label,
     matmul32: Label,
     matmul32_worker: Label,
+    matmul32_into: Label,
+    splitmix64: Label,
+    rand_num: Label,
+    randn_num: Label,
+    rand_vec: Label,
+    rand_vec_worker: Label,
+    randn_vec: Label,
+    randn_vec_worker: Label,
+    rand32_vec: Label,
+    rand32_vec_worker: Label,
+    randn32_vec: Label,
+    randn32_vec_worker: Label,
+    transpose: Label,
+    transpose_worker: Label,
+    transpose32: Label,
+    transpose32_worker: Label,
+    argmax: Label,
+    argmax_worker: Label,
+    argmax32: Label,
+    argmax32_worker: Label,
     print_str: Label,
     print_num: Label,
     str_concat: Label,
@@ -195,6 +226,24 @@ struct RtLabels {
     c_20: u32,
     c_0125: u32,
     c_two51: u32,
+    c_two_pi: u32,
+    c_sm_c1: u32,
+    c_sm_c2_lo: u32,
+    c_sm_c2_hi: u32,
+    c_sm_c3_lo: u32,
+    c_sm_c3_hi: u32,
+    c_sm_step4: u32,
+    c_sm_step8: u32,
+    v_sm_init_offsets: u32,
+    v_sm_init_2offsets: u32,
+    v_perm_lo32: u32,
+    v_idx_0_3_q: u32,
+    v_idx_4_q: u32,
+    v_idx_0_7_d: u32,
+    v_idx_8_d: u32,
+    c_one_bits: u32,
+    f32_one_bits: u32,
+    f32_two_pi: u32,
     c_10: u32,
     c_1e15: u32,
     c_1e_neg5: u32,
@@ -261,10 +310,20 @@ struct RtLabels {
     s_k_dot32: u32,
     s_k_sum32: u32,
     s_k_matmul32: u32,
+    s_k_matmul32_fp16: u32,
     s_k_matmul32_fp32: u32,
+    s_k_rand: u32,
+    s_k_randn: u32,
+    s_k_rand32: u32,
+    s_k_randn32: u32,
+    s_k_transpose: u32,
+    s_k_transpose32: u32,
+    s_k_argmax: u32,
+    s_k_argmax32: u32,
     t_gpu_fp64: u32,
     t_gpu_fp32: u32,
     t_gpu_wmma: u32,
+    t_gpu_wmma_fp16: u32,
     t_gpu_fp32_mm: u32,
     t_mt_fp64: u32,
     t_mt_fp32: u32,
@@ -462,6 +521,12 @@ impl<'a> Compiler<'a> {
             self.a.lea_rip(RCX, Target::Data(DATA_START_QPC));
             self.a.call_iat(Import::QueryPerformanceCounter);
 
+            self.a.mov_r_rip(RAX, Target::Data(DATA_START_QPC));
+            self.a.mov_ri64(RCX, 0x9E37_79B9_7F4A_7C15);
+            self.a.xor_rr(RAX, RCX);
+            self.a.lea_rip(RCX, Target::Data(DATA_RNG_CTR));
+            self.a.mov_mr(RCX, 0, RAX);
+
             for v in vars {
                 if v.ty.is_managed() && !let_vars.contains(&v.id) {
                     self.scopes[0].push(v.id);
@@ -625,7 +690,7 @@ pub fn dump_ptx(prog: &TypedProgram, opts: CompileOptions) -> String {
     for f in &prog.fns {
         collect_plans_stmts(&f.body, &mut plans);
     }
-    let mut ptx_src = ptx::emit_ptx_module(&plans, opts.strict_fp32);
+    let mut ptx_src = ptx::emit_ptx_module(&plans, opts.matmul32_mode);
     if ptx_src.ends_with('\0') {
         ptx_src.pop();
     }
@@ -638,7 +703,7 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
     for f in &prog.fns {
         collect_plans_stmts(&f.body, &mut plans);
     }
-    let ptx_src = ptx::emit_ptx_module(&plans, opts.strict_fp32);
+    let ptx_src = ptx::emit_ptx_module(&plans, opts.matmul32_mode);
 
     let mut a = Asm::new();
     let mut cu_names = [0u32; 13];
@@ -666,8 +731,29 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
         dot32_worker: a.new_label(),
         matmul: a.new_label(),
         matmul_worker: a.new_label(),
+        matmul_into: a.new_label(),
         matmul32: a.new_label(),
         matmul32_worker: a.new_label(),
+        matmul32_into: a.new_label(),
+        splitmix64: a.new_label(),
+        rand_num: a.new_label(),
+        randn_num: a.new_label(),
+        rand_vec: a.new_label(),
+        rand_vec_worker: a.new_label(),
+        randn_vec: a.new_label(),
+        randn_vec_worker: a.new_label(),
+        rand32_vec: a.new_label(),
+        rand32_vec_worker: a.new_label(),
+        randn32_vec: a.new_label(),
+        randn32_vec_worker: a.new_label(),
+        transpose: a.new_label(),
+        transpose_worker: a.new_label(),
+        transpose32: a.new_label(),
+        transpose32_worker: a.new_label(),
+        argmax: a.new_label(),
+        argmax_worker: a.new_label(),
+        argmax32: a.new_label(),
+        argmax32_worker: a.new_label(),
         print_str: a.new_label(),
         print_num: a.new_label(),
         str_concat: a.new_label(),
@@ -708,6 +794,56 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
         c_20: a.intern_f64(20.0),
         c_0125: a.intern_f64(0.125),
         c_two51: a.intern_f64((1u64 << 51) as f64),
+        c_two_pi: a.intern_f64(2.0 * std::f64::consts::PI),
+        c_sm_c1: a.intern_f64_bits(0x9E37_79B9_7F4A_7C15),
+        c_sm_c2_lo: a.intern_f64_bits(0x1CE4_E5B9),
+        c_sm_c2_hi: a.intern_f64_bits(0xBF58_476D),
+        c_sm_c3_lo: a.intern_f64_bits(0x1331_11EB),
+        c_sm_c3_hi: a.intern_f64_bits(0x94D0_49BB),
+        c_sm_step4: a.intern_f64_bits(4u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        c_sm_step8: a.intern_f64_bits(8u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        v_sm_init_offsets: {
+            let mut buf = [0u8; 32];
+            for k in 0..4u64 {
+                buf[k as usize * 8..k as usize * 8 + 8]
+                    .copy_from_slice(&k.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+            }
+            a.intern_bytes_32(&buf)
+        },
+        v_sm_init_2offsets: {
+            let mut buf = [0u8; 32];
+            for k in 0..4u64 {
+                buf[k as usize * 8..k as usize * 8 + 8]
+                    .copy_from_slice(&(k * 2).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+            }
+            a.intern_bytes_32(&buf)
+        },
+        v_perm_lo32: {
+            let mut buf = [0u8; 32];
+            for (k, &v) in [0u32, 2, 4, 6, 0, 2, 4, 6].iter().enumerate() {
+                buf[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            a.intern_bytes_32(&buf)
+        },
+        v_idx_0_3_q: {
+            let mut buf = [0u8; 32];
+            for k in 0..4i64 {
+                buf[k as usize * 8..k as usize * 8 + 8].copy_from_slice(&k.to_le_bytes());
+            }
+            a.intern_bytes_32(&buf)
+        },
+        v_idx_4_q: a.intern_f64_bits(4),
+        v_idx_0_7_d: {
+            let mut buf = [0u8; 32];
+            for k in 0..8i32 {
+                buf[k as usize * 4..k as usize * 4 + 4].copy_from_slice(&k.to_le_bytes());
+            }
+            a.intern_bytes_32(&buf)
+        },
+        v_idx_8_d: a.intern_f32_bits(8),
+        c_one_bits: a.intern_f64_bits(0x3FF0_0000_0000_0000),
+        f32_one_bits: a.intern_f32_bits(0x3F80_0000),
+        f32_two_pi: a.intern_f32(2.0 * std::f32::consts::PI),
         c_10: a.intern_f64(10.0),
         c_1e15: a.intern_f64(1e15),
         c_1e_neg5: a.intern_f64(1e-5),
@@ -772,10 +908,20 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
         s_k_dot32: a.intern_raw(b"k_dot32\0"),
         s_k_sum32: a.intern_raw(b"k_sum32\0"),
         s_k_matmul32: a.intern_raw(b"k_matmul32\0"),
+        s_k_matmul32_fp16: a.intern_raw(b"k_matmul32_fp16\0"),
         s_k_matmul32_fp32: a.intern_raw(b"k_matmul32_fp32\0"),
+        s_k_rand: a.intern_raw(b"k_rand\0"),
+        s_k_randn: a.intern_raw(b"k_randn\0"),
+        s_k_rand32: a.intern_raw(b"k_rand32\0"),
+        s_k_randn32: a.intern_raw(b"k_randn32\0"),
+        s_k_transpose: a.intern_raw(b"k_transpose\0"),
+        s_k_transpose32: a.intern_raw(b"k_transpose32\0"),
+        s_k_argmax: a.intern_raw(b"k_argmax\0"),
+        s_k_argmax32: a.intern_raw(b"k_argmax32\0"),
         t_gpu_fp64: a.intern_raw(b"GPU-PTX-FP64\0"),
         t_gpu_fp32: a.intern_raw(b"GPU-PTX-FP32\0"),
         t_gpu_wmma: a.intern_raw(b"GPU-PTX-WMMA\0"),
+        t_gpu_wmma_fp16: a.intern_raw(b"GPU-PTX-WMMA-FP16\0"),
         t_gpu_fp32_mm: a.intern_raw(b"GPU-PTX-FP32-MM\0"),
         t_mt_fp64: a.intern_raw(b"CPU-MT-AVX2-FP64\0"),
         t_mt_fp32: a.intern_raw(b"CPU-MT-AVX2-FP32\0"),
@@ -948,6 +1094,15 @@ fn stmts_has_str_or_print(stmts: &[TypedStmt]) -> bool {
                 || stmts_has_str_or_print(else_body)
         }
         TypedStmt::VoidCall { args, .. } => args.iter().any(expr_has_str),
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => [c, a, b, m, k, n, beta].into_iter().any(expr_has_str),
         _ => false,
     })
 }
@@ -1080,6 +1235,22 @@ fn stmt_eval_depth(s: &TypedStmt) -> usize {
                 .max()
                 .unwrap_or(0)
         }
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => {
+            2 + [c, a, b, m, k, n, beta]
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| i + expr_eval_depth(e))
+                .max()
+                .unwrap_or(0)
+        }
         TypedStmt::VecLoop(plan) => expr_eval_depth(&plan.start)
             .max(expr_eval_depth(&plan.end))
             .max(
@@ -1147,6 +1318,21 @@ fn stmt_max_call_args(s: &TypedStmt) -> usize {
         TypedStmt::VoidCall { args, .. } => args
             .len()
             .max(args.iter().map(expr_max_call_args).max().unwrap_or(0)),
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => 7usize.max(
+            [c, a, b, m, k, n, beta]
+                .into_iter()
+                .map(expr_max_call_args)
+                .max()
+                .unwrap_or(0),
+        ),
         TypedStmt::For {
             start, end, body, ..
         } => expr_max_call_args(start)
@@ -1284,6 +1470,19 @@ fn count_stmt_vars(s: &TypedStmt, out: &mut HashMap<VarId, usize>) {
                 count_expr_vars(a, out);
             }
         }
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => {
+            for e in [c, a, b, m, k, n, beta] {
+                count_expr_vars(e, out);
+            }
+        }
         TypedStmt::Print(e) | TypedStmt::Expr(e) | TypedStmt::Return(Some(e)) => {
             count_expr_vars(e, out)
         }
@@ -1335,6 +1534,42 @@ mod tests {
         a.text.clear();
         a.vmovmskps(0, 0); // vmovmskps eax, ymm0
         assert_eq!(&a.text, &[0xC5, 0xFC, 0x50, 0xC0]);
+
+        a.text.clear();
+        a.vpaddq(0, 1, 2); // vpaddq ymm0, ymm1, ymm2
+        assert_eq!(&a.text, &[0xC5, 0xF5, 0xD4, 0xC2]);
+
+        a.text.clear();
+        a.vpmuludq(0, 1, 2); // vpmuludq ymm0, ymm1, ymm2
+        assert_eq!(&a.text, &[0xC5, 0xF5, 0xF4, 0xC2]);
+
+        a.text.clear();
+        a.vpermps(0, 1, 2); // vpermps ymm0, ymm1, ymm2
+        assert_eq!(&a.text, &[0xC4, 0xE2, 0x75, 0x16, 0xC2]);
+
+        a.text.clear();
+        a.vinsertf128(0, 0, 1, 1); // vinsertf128 ymm0, ymm0, xmm1, 1
+        assert_eq!(&a.text, &[0xC4, 0xE3, 0x7D, 0x18, 0xC1, 0x01]);
+
+        a.text.clear();
+        a.lock_xadd_mr(RCX, 0, RAX); // lock xadd qword ptr [rcx], rax
+        assert_eq!(&a.text, &[0xF0, 0x48, 0x0F, 0xC1, 0x01]);
+
+        a.text.clear();
+        a.vunpcklpd(4, 0, 1, true); // vunpcklpd ymm4, ymm0, ymm1
+        assert_eq!(&a.text, &[0xC5, 0xFD, 0x14, 0xE1]);
+
+        a.text.clear();
+        a.vperm2f128(0, 4, 6, 0x20); // vperm2f128 ymm0, ymm4, ymm6, 0x20
+        assert_eq!(&a.text, &[0xC4, 0xE3, 0x5D, 0x06, 0xC6, 0x20]);
+
+        a.text.clear();
+        a.vshufps(0, 8, 10, 0x44, true); // vshufps ymm0, ymm8, ymm10, 0x44
+        assert_eq!(&a.text, &[0xC4, 0xC1, 0x3C, 0xC6, 0xC2, 0x44]);
+
+        a.text.clear();
+        a.vucomiss(1, 0); // vucomiss xmm1, xmm0
+        assert_eq!(&a.text, &[0xC5, 0xF8, 0x2E, 0xC8]);
     }
 
     #[test]
@@ -1395,18 +1630,26 @@ mod tests {
         };
         let opts = CompileOptions {
             trace_tier: true,
-            strict_fp32: false,
+            matmul32_mode: Matmul32Mode::Tf32Wmma,
         };
         let ptx = dump_ptx(&prog, opts);
-        assert!(ptx.contains("k_vp_0") && ptx.contains("k_matmul32") && !ptx.ends_with('\0'));
+        assert!(ptx.contains("k_vp_0") && ptx.contains("k_matmul32(") && !ptx.ends_with('\0'));
+        let fp16_ptx = dump_ptx(
+            &prog,
+            CompileOptions {
+                trace_tier: false,
+                matmul32_mode: Matmul32Mode::Fp16Wmma,
+            },
+        );
+        assert!(fp16_ptx.contains("k_matmul32_fp16("));
         let strict_ptx = dump_ptx(
             &prog,
             CompileOptions {
                 trace_tier: false,
-                strict_fp32: true,
+                matmul32_mode: Matmul32Mode::StrictFp32,
             },
         );
-        assert!(strict_ptx.contains("k_matmul32_fp32"));
+        assert!(strict_ptx.contains("k_matmul32_fp32("));
         let exe = compile(&prog, opts).unwrap();
         assert_eq!(&exe[0..2], b"MZ");
         assert!(exe.windows(3).any(|w| w == [0xC5, 0xF8, 0x77]));
@@ -1415,11 +1658,20 @@ mod tests {
             .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 2 && (w[2] & 0x84) == 0x84 && w[3] == 0xB8));
         assert!(exe.windows(6).any(|w| w == b"k_vp_0"));
         assert!(exe.windows(12).any(|w| w == b"GPU-PTX-WMMA"));
+        let fp16_exe = compile(
+            &prog,
+            CompileOptions {
+                trace_tier: true,
+                matmul32_mode: Matmul32Mode::Fp16Wmma,
+            },
+        )
+        .unwrap();
+        assert!(fp16_exe.windows(17).any(|w| w == b"GPU-PTX-WMMA-FP16"));
         let strict_exe = compile(
             &prog,
             CompileOptions {
                 trace_tier: true,
-                strict_fp32: true,
+                matmul32_mode: Matmul32Mode::StrictFp32,
             },
         )
         .unwrap();

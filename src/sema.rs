@@ -6,22 +6,30 @@ use crate::ast::{
 };
 
 pub fn check(prog: &Program) -> Result<TypedProgram, String> {
+    let mut errors = Vec::new();
     let mut fn_defs = HashMap::new();
     for f in &prog.fns {
         if Builtin::from_name(&f.name).is_some() {
-            return Err(err(f.span, &format!("cannot redefine builtin '{}'", f.name)));
+            errors.push(err(f.span, &format!("cannot redefine builtin '{}'", f.name)));
+            continue;
         }
-        if fn_defs.insert(f.name.clone(), f).is_some() {
-            return Err(err(f.span, &format!("duplicate function '{}'", f.name)));
+        if fn_defs.contains_key(&f.name) {
+            errors.push(err(f.span, &format!("duplicate function '{}'", f.name)));
+            continue;
         }
         let mut seen = HashSet::new();
+        let mut dup_param = false;
         for p in &f.params {
             if !seen.insert(p.as_str()) {
-                return Err(err(
+                errors.push(err(
                     f.span,
                     &format!("duplicate parameter '{p}' in function '{}'", f.name),
                 ));
+                dup_param = true;
             }
+        }
+        if !dup_param {
+            fn_defs.insert(f.name.clone(), f);
         }
     }
 
@@ -31,17 +39,18 @@ pub fn check(prog: &Program) -> Result<TypedProgram, String> {
         fn_rets: Vec::new(),
         typed_fns: Vec::new(),
         deferred_recheck: Vec::new(),
+        errors,
     };
     let mut main_ctx = ScopeCtx::new(false, false);
-    let stmts = sema.check_stmts(&mut main_ctx, &prog.stmts).map_err(|e| match e {
-        SemaErr::Fatal(s) => s,
-        SemaErr::PendingRet(_) => unreachable!("main has no pending recursion"),
-    })?;
-    sema.drain_deferred().map_err(|e| match e {
-        SemaErr::Fatal(s) => s,
-        SemaErr::PendingRet(_) => unreachable!("deferred recheck cannot remain pending"),
-    })?;
+    let stmts = sema
+        .check_stmts(&mut main_ctx, &prog.stmts)
+        .unwrap_or_else(|_| unreachable!("main has no pending recursion"));
+    sema.errors.extend(main_ctx.errs);
+    sema.drain_deferred();
 
+    if !sema.errors.is_empty() {
+        return Err(sema.errors.join("\n"));
+    }
     let fns = sema
         .typed_fns
         .into_iter()
@@ -67,35 +76,52 @@ fn ty_name(ty: Type) -> &'static str {
     }
 }
 
-enum SemaErr {
-    Fatal(String),
-    PendingRet(FnId),
+fn dummy_expr() -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::Num(0.0),
+        ty: Type::Num,
+    }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnRet {
+    Inferring,
+    Resolved(Option<Type>),
+    Poison,
+}
+
+struct PendingRet(FnId);
 
 struct ScopeCtx {
     vars: Vec<VarInfo>,
+    var_tys: Vec<Option<Type>>,
     scopes: Vec<HashMap<String, VarId>>,
     pending_vars: Vec<HashSet<String>>,
     ret_ty: Option<Option<Type>>,
+    ret_poison: bool,
     in_fn: bool,
     allow_pending: bool,
     loop_depth: u32,
     pending_ids: Vec<FnId>,
     saw_pending_val: bool,
+    errs: Vec<String>,
 }
 
 impl ScopeCtx {
     fn new(in_fn: bool, allow_pending: bool) -> Self {
         Self {
             vars: Vec::new(),
+            var_tys: Vec::new(),
             scopes: vec![HashMap::new()],
             pending_vars: vec![HashSet::new()],
             ret_ty: None,
+            ret_poison: false,
             in_fn,
             allow_pending,
             loop_depth: 0,
             pending_ids: Vec::new(),
             saw_pending_val: false,
+            errs: Vec::new(),
         }
     }
 
@@ -109,10 +135,11 @@ impl ScopeCtx {
         self.pending_vars.pop();
     }
 
-    fn lookup(&self, name: &str) -> Option<&VarInfo> {
+    fn lookup(&self, name: &str) -> Option<(VarId, Option<Type>, bool)> {
         for scope in self.scopes.iter().rev() {
             if let Some(&id) = scope.get(name) {
-                return Some(&self.vars[id.0 as usize]);
+                let i = id.0 as usize;
+                return Some((id, self.var_tys[i], self.vars[i].is_loop_var));
             }
         }
         None
@@ -122,13 +149,14 @@ impl ScopeCtx {
         self.allow_pending && self.pending_vars.iter().rev().any(|s| s.contains(name))
     }
 
-    fn define_var(&mut self, name: String, ty: Type, is_loop_var: bool) -> VarId {
+    fn define_var(&mut self, name: String, ty: Option<Type>, is_loop_var: bool) -> VarId {
         let id = VarId(self.vars.len() as u32);
         self.vars.push(VarInfo {
             id,
-            ty,
+            ty: ty.unwrap_or(Type::Num),
             is_loop_var,
         });
+        self.var_tys.push(ty);
         self.scopes
             .last_mut()
             .expect("scope stack non-empty")
@@ -140,89 +168,101 @@ impl ScopeCtx {
 struct Sema<'a> {
     fn_defs: HashMap<String, &'a FnDef>,
     specs: HashMap<(String, Vec<Type>), FnId>,
-    fn_rets: Vec<Option<Option<Type>>>,
+    fn_rets: Vec<FnRet>,
     typed_fns: Vec<Option<TypedFn>>,
     deferred_recheck: Vec<(FnId, &'a FnDef, Vec<Type>)>,
+    errors: Vec<String>,
 }
 
 impl<'a> Sema<'a> {
     fn specialize_fn(
         &mut self,
+        ctx: &mut ScopeCtx,
         name: &str,
         arg_types: &[Type],
         span: Span,
-    ) -> Result<(FnId, Option<Type>), SemaErr> {
+    ) -> Result<(FnId, FnRet), PendingRet> {
         let Some(&fn_def) = self.fn_defs.get(name) else {
-            return Err(SemaErr::Fatal(err(
-                span,
-                &format!("unknown function '{name}'"),
-            )));
+            ctx.errs.push(err(span, &format!("unknown function '{name}'")));
+            return Ok((FnId(0), FnRet::Poison));
         };
         if arg_types.len() != fn_def.params.len() {
-            return Err(SemaErr::Fatal(err(
+            ctx.errs.push(err(
                 span,
                 &format!(
                     "{name} expects {} argument(s), got {}",
                     fn_def.params.len(),
                     arg_types.len()
                 ),
-            )));
+            ));
+            return Ok((FnId(0), FnRet::Poison));
         }
         let key = (name.to_string(), arg_types.to_vec());
         if let Some(&id) = self.specs.get(&key) {
             return match self.fn_rets[id.0 as usize] {
-                Some(ret) => Ok((id, ret)),
-                None => Err(SemaErr::PendingRet(id)),
+                FnRet::Inferring => Err(PendingRet(id)),
+                other => Ok((id, other)),
             };
         }
 
         let id = FnId(self.typed_fns.len() as u32);
         self.specs.insert(key, id);
-        self.fn_rets.push(None);
+        self.fn_rets.push(FnRet::Inferring);
         self.typed_fns.push(None);
 
-        let mut ctx = self.init_fn_ctx(fn_def, arg_types, true);
-        let body = self.check_stmts(&mut ctx, &fn_def.body)?;
-        let ret_ty = match ctx.ret_ty {
-            Some(r) => r,
-            None if ctx.saw_pending_val => {
-                return Err(SemaErr::Fatal(err(
-                    fn_def.span,
-                    &format!("cannot infer return type of recursive function '{name}'"),
-                )));
+        let mut fctx = self.init_fn_ctx(fn_def, arg_types, true);
+        let body = self.check_stmts(&mut fctx, &fn_def.body)?;
+        let ret_state = if fctx.ret_poison {
+            FnRet::Poison
+        } else {
+            match fctx.ret_ty {
+                Some(r) => FnRet::Resolved(r),
+                None if fctx.saw_pending_val => {
+                    fctx.errs.push(err(
+                        fn_def.span,
+                        &format!("cannot infer return type of recursive function '{name}'"),
+                    ));
+                    FnRet::Poison
+                }
+                None => FnRet::Resolved(None),
             }
-            None => None,
         };
-        self.fn_rets[id.0 as usize] = Some(ret_ty);
+        self.fn_rets[id.0 as usize] = ret_state;
 
-        if ctx.pending_ids.is_empty() {
-            if ret_ty.is_some() && !all_paths_return(&body) {
-                return Err(SemaErr::Fatal(err(
-                    fn_def.span,
-                    &format!("not all code paths return a value in function '{name}'"),
-                )));
+        if ret_state == FnRet::Poison || fctx.pending_ids.is_empty() {
+            if let FnRet::Resolved(Some(_)) = ret_state {
+                if !all_paths_return(&body) {
+                    fctx.errs.push(err(
+                        fn_def.span,
+                        &format!("not all code paths return a value in function '{name}'"),
+                    ));
+                }
             }
+            self.errors.extend(fctx.errs);
             let params = (0..fn_def.params.len() as u32).map(VarId).collect();
             self.typed_fns[id.0 as usize] = Some(TypedFn {
                 params,
-                vars: ctx.vars,
-                ret_ty,
+                vars: fctx.vars,
+                ret_ty: match ret_state {
+                    FnRet::Resolved(r) => r,
+                    _ => None,
+                },
                 body,
             });
-        } else if ctx.pending_ids.iter().all(|&pid| pid == id) {
-            self.check_fn_strict(id, fn_def, arg_types, ret_ty)?;
+        } else if fctx.pending_ids.iter().all(|&pid| pid == id) {
+            self.check_fn_strict(id, fn_def, arg_types, ret_state)?;
         } else {
             self.deferred_recheck
                 .push((id, fn_def, arg_types.to_vec()));
         }
 
-        Ok((id, ret_ty))
+        Ok((id, ret_state))
     }
 
     fn init_fn_ctx(&self, fn_def: &FnDef, arg_types: &[Type], allow_pending: bool) -> ScopeCtx {
         let mut ctx = ScopeCtx::new(true, allow_pending);
         for (p, &ty) in fn_def.params.iter().zip(arg_types) {
-            ctx.define_var(p.clone(), ty, false);
+            ctx.define_var(p.clone(), Some(ty), false);
         }
         ctx
     }
@@ -232,50 +272,56 @@ impl<'a> Sema<'a> {
         id: FnId,
         fn_def: &FnDef,
         arg_types: &[Type],
-        ret_ty: Option<Type>,
-    ) -> Result<(), SemaErr> {
-        let mut ctx = self.init_fn_ctx(fn_def, arg_types, false);
-        let body = self.check_stmts(&mut ctx, &fn_def.body)?;
-        if ret_ty.is_some() && !all_paths_return(&body) {
-            return Err(SemaErr::Fatal(err(
+        ret_state: FnRet,
+    ) -> Result<(), PendingRet> {
+        let mut fctx = self.init_fn_ctx(fn_def, arg_types, false);
+        let body = self.check_stmts(&mut fctx, &fn_def.body)?;
+        let ret_ty = match ret_state {
+            FnRet::Resolved(r) => r,
+            _ => None,
+        };
+        if ret_ty.is_some() && !fctx.ret_poison && !all_paths_return(&body) {
+            fctx.errs.push(err(
                 fn_def.span,
                 &format!(
                     "not all code paths return a value in function '{}'",
                     fn_def.name
                 ),
-            )));
+            ));
         }
+        self.errors.extend(fctx.errs);
         let params = (0..fn_def.params.len() as u32).map(VarId).collect();
         self.typed_fns[id.0 as usize] = Some(TypedFn {
             params,
-            vars: ctx.vars,
+            vars: fctx.vars,
             ret_ty,
             body,
         });
         Ok(())
     }
 
-    fn drain_deferred(&mut self) -> Result<(), SemaErr> {
+    fn drain_deferred(&mut self) {
         while let Some((id, fn_def, arg_types)) = self.deferred_recheck.pop() {
-            let ret_ty = self.fn_rets[id.0 as usize].expect("deferred fn return resolved");
-            self.check_fn_strict(id, fn_def, &arg_types, ret_ty)?;
+            let ret_state = self.fn_rets[id.0 as usize];
+            if ret_state != FnRet::Poison {
+                let _ = self.check_fn_strict(id, fn_def, &arg_types, ret_state);
+            }
         }
-        Ok(())
     }
 
-    fn check_block(&mut self, ctx: &mut ScopeCtx, stmts: &[Stmt]) -> Result<Vec<TypedStmt>, SemaErr> {
+    fn check_block(&mut self, ctx: &mut ScopeCtx, stmts: &[Stmt]) -> Result<Vec<TypedStmt>, PendingRet> {
         ctx.push_scope();
         let res = self.check_stmts(ctx, stmts);
         ctx.pop_scope();
         res
     }
 
-    fn check_stmts(&mut self, ctx: &mut ScopeCtx, stmts: &[Stmt]) -> Result<Vec<TypedStmt>, SemaErr> {
+    fn check_stmts(&mut self, ctx: &mut ScopeCtx, stmts: &[Stmt]) -> Result<Vec<TypedStmt>, PendingRet> {
         let mut out = Vec::with_capacity(stmts.len());
         for stmt in stmts {
             match self.check_stmt(ctx, stmt) {
                 Ok(ts) => out.push(ts),
-                Err(SemaErr::PendingRet(pid)) if ctx.allow_pending => {
+                Err(PendingRet(pid)) if ctx.allow_pending => {
                     ctx.pending_ids.push(pid);
                     if let Stmt::Let { name, .. } = stmt {
                         ctx.pending_vars
@@ -303,44 +349,41 @@ impl<'a> Sema<'a> {
         Ok(out)
     }
 
-    fn check_stmt(&mut self, ctx: &mut ScopeCtx, stmt: &Stmt) -> Result<TypedStmt, SemaErr> {
+    fn check_stmt(&mut self, ctx: &mut ScopeCtx, stmt: &Stmt) -> Result<TypedStmt, PendingRet> {
         match stmt {
             Stmt::Let { name, value } => {
-                let value = self.check_expr(ctx, value)?;
-                let var = ctx.define_var(name.clone(), value.ty, false);
+                let (value, ty) = self.check_expr(ctx, value)?;
+                let var = ctx.define_var(name.clone(), ty, false);
                 Ok(TypedStmt::Let { var, value })
             }
             Stmt::Assign { name, value, span } => {
-                let Some(info) = ctx.lookup(name).cloned() else {
+                let (value, val_ty) = self.check_expr(ctx, value)?;
+                let Some((id, var_ty, is_loop_var)) = ctx.lookup(name) else {
                     if ctx.is_pending_var(name) {
-                        return Err(SemaErr::PendingRet(FnId(0)));
+                        return Err(PendingRet(FnId(0)));
                     }
-                    return Err(SemaErr::Fatal(err(
-                        *span,
-                        &format!("undefined variable '{name}'"),
-                    )));
+                    ctx.errs
+                        .push(err(*span, &format!("undefined variable '{name}'")));
+                    return Ok(TypedStmt::Expr(dummy_expr()));
                 };
-                if info.is_loop_var {
-                    return Err(SemaErr::Fatal(err(
+                if is_loop_var {
+                    ctx.errs.push(err(
                         *span,
                         &format!("cannot assign to loop variable '{name}'"),
-                    )));
+                    ));
+                } else if let (Some(expected), Some(got)) = (var_ty, val_ty) {
+                    if got != expected {
+                        ctx.errs.push(err(
+                            *span,
+                            &format!(
+                                "cannot assign {} to {} variable '{name}'",
+                                ty_name(got),
+                                ty_name(expected)
+                            ),
+                        ));
+                    }
                 }
-                let value = self.check_expr(ctx, value)?;
-                if value.ty != info.ty {
-                    return Err(SemaErr::Fatal(err(
-                        *span,
-                        &format!(
-                            "cannot assign {} to {} variable '{name}'",
-                            ty_name(value.ty),
-                            ty_name(info.ty)
-                        ),
-                    )));
-                }
-                Ok(TypedStmt::Assign {
-                    var: info.id,
-                    value,
-                })
+                Ok(TypedStmt::Assign { var: id, value })
             }
             Stmt::IndexAssign {
                 target,
@@ -348,25 +391,26 @@ impl<'a> Sema<'a> {
                 value,
                 span,
             } => {
-                let Some(info) = ctx.lookup(target).cloned() else {
+                let (index, _) = self.expect_type(ctx, index, Type::Num, "vector index")?;
+                let (value, _) = self.expect_type(ctx, value, Type::Num, "vector element")?;
+                let Some((id, var_ty, _)) = ctx.lookup(target) else {
                     if ctx.is_pending_var(target) {
-                        return Err(SemaErr::PendingRet(FnId(0)));
+                        return Err(PendingRet(FnId(0)));
                     }
-                    return Err(SemaErr::Fatal(err(
-                        *span,
-                        &format!("undefined variable '{target}'"),
-                    )));
+                    ctx.errs
+                        .push(err(*span, &format!("undefined variable '{target}'")));
+                    return Ok(TypedStmt::Expr(dummy_expr()));
                 };
-                if !info.ty.is_vec() {
-                    return Err(SemaErr::Fatal(err(
-                        *span,
-                        &format!("cannot index {} variable '{target}'", ty_name(info.ty)),
-                    )));
+                if let Some(ty) = var_ty {
+                    if !ty.is_vec() {
+                        ctx.errs.push(err(
+                            *span,
+                            &format!("cannot index {} variable '{target}'", ty_name(ty)),
+                        ));
+                    }
                 }
-                let index = self.expect_type(ctx, index, Type::Num, "vector index")?;
-                let value = self.expect_type(ctx, value, Type::Num, "vector element")?;
                 Ok(TypedStmt::IndexAssign {
-                    vec: info.id,
+                    vec: id,
                     index,
                     value,
                 })
@@ -377,11 +421,11 @@ impl<'a> Sema<'a> {
                 end,
                 body,
             } => {
-                let start = self.expect_type(ctx, start, Type::Num, "loop start")?;
-                let end = self.expect_type(ctx, end, Type::Num, "loop end")?;
+                let (start, _) = self.expect_type(ctx, start, Type::Num, "loop start")?;
+                let (end, _) = self.expect_type(ctx, end, Type::Num, "loop end")?;
                 ctx.push_scope();
                 ctx.loop_depth += 1;
-                let var_id = ctx.define_var(var.clone(), Type::Num, true);
+                let var_id = ctx.define_var(var.clone(), Some(Type::Num), true);
                 let body_res = self.check_stmts(ctx, body);
                 ctx.loop_depth -= 1;
                 ctx.pop_scope();
@@ -393,7 +437,7 @@ impl<'a> Sema<'a> {
                 })
             }
             Stmt::While { cond, body } => {
-                let cond = self.expect_type(ctx, cond, Type::Num, "while condition")?;
+                let (cond, _) = self.expect_type(ctx, cond, Type::Num, "while condition")?;
                 ctx.loop_depth += 1;
                 let body_res = self.check_block(ctx, body);
                 ctx.loop_depth -= 1;
@@ -402,24 +446,12 @@ impl<'a> Sema<'a> {
                     body: body_res?,
                 })
             }
-            Stmt::Break { span } => {
-                if ctx.loop_depth == 0 {
-                    return Err(SemaErr::Fatal(err(*span, "break outside loop")));
-                }
-                Ok(TypedStmt::Break)
-            }
-            Stmt::Continue { span } => {
-                if ctx.loop_depth == 0 {
-                    return Err(SemaErr::Fatal(err(*span, "continue outside loop")));
-                }
-                Ok(TypedStmt::Continue)
-            }
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let cond = self.expect_type(ctx, cond, Type::Num, "if condition")?;
+                let (cond, _) = self.expect_type(ctx, cond, Type::Num, "if condition")?;
                 let then_body = self.check_block(ctx, then_body)?;
                 let else_body = self.check_block(ctx, else_body)?;
                 Ok(TypedStmt::If {
@@ -428,9 +460,25 @@ impl<'a> Sema<'a> {
                     else_body,
                 })
             }
+            Stmt::Break { span } => {
+                if ctx.loop_depth == 0 {
+                    ctx.errs.push(err(*span, "break outside loop"));
+                }
+                Ok(TypedStmt::Break)
+            }
+            Stmt::Continue { span } => {
+                if ctx.loop_depth == 0 {
+                    ctx.errs.push(err(*span, "continue outside loop"));
+                }
+                Ok(TypedStmt::Continue)
+            }
             Stmt::Return { value, span } => {
                 if !ctx.in_fn {
-                    return Err(SemaErr::Fatal(err(*span, "return outside function")));
+                    ctx.errs.push(err(*span, "return outside function"));
+                    if let Some(expr) = value {
+                        let _ = self.check_expr(ctx, expr)?;
+                    }
+                    return Ok(TypedStmt::Return(None));
                 }
                 match value {
                     None => {
@@ -438,35 +486,37 @@ impl<'a> Sema<'a> {
                             None => ctx.ret_ty = Some(None),
                             Some(None) => {}
                             Some(Some(expected)) => {
-                                return Err(SemaErr::Fatal(err(
+                                ctx.errs.push(err(
                                     *span,
                                     &format!("must return {} value", ty_name(expected)),
-                                )));
+                                ));
+                                ctx.ret_poison = true;
                             }
                         }
                         Ok(TypedStmt::Return(None))
                     }
                     Some(expr) => {
-                        let val = self.check_expr(ctx, expr)?;
-                        match ctx.ret_ty {
-                            None => ctx.ret_ty = Some(Some(val.ty)),
-                            Some(None) => {
-                                return Err(SemaErr::Fatal(err(
-                                    *span,
-                                    "void function cannot return a value",
-                                )));
+                        let (val, val_ty) = self.check_expr(ctx, expr)?;
+                        match (ctx.ret_ty, val_ty) {
+                            (_, None) => ctx.ret_poison = true,
+                            (None, Some(ty)) => ctx.ret_ty = Some(Some(ty)),
+                            (Some(None), Some(_)) => {
+                                ctx.errs
+                                    .push(err(*span, "void function cannot return a value"));
+                                ctx.ret_poison = true;
                             }
-                            Some(Some(expected)) if expected != val.ty => {
-                                return Err(SemaErr::Fatal(err(
+                            (Some(Some(expected)), Some(got)) if expected != got => {
+                                ctx.errs.push(err(
                                     *span,
                                     &format!(
                                         "return type mismatch: expected {}, got {}",
                                         ty_name(expected),
-                                        ty_name(val.ty)
+                                        ty_name(got)
                                     ),
-                                )));
+                                ));
+                                ctx.ret_poison = true;
                             }
-                            Some(Some(_)) => {}
+                            (Some(Some(_)), Some(_)) => {}
                         }
                         Ok(TypedStmt::Return(Some(val)))
                     }
@@ -476,52 +526,146 @@ impl<'a> Sema<'a> {
                 if let ExprKind::Call { name, args } = &expr.kind {
                     if name == "print" {
                         if args.len() != 1 {
-                            return Err(SemaErr::Fatal(err(*span, "print expects 1 argument")));
+                            ctx.errs.push(err(*span, "print expects 1 argument"));
+                            for a in args {
+                                let _ = self.check_expr(ctx, a)?;
+                            }
+                            return Ok(TypedStmt::Expr(dummy_expr()));
                         }
-                        let arg = self.check_expr(ctx, &args[0])?;
-                        if !matches!(arg.ty, Type::Num | Type::Str) {
-                            return Err(SemaErr::Fatal(err(
-                                args[0].span,
-                                &format!("cannot print {}", ty_name(arg.ty)),
-                            )));
+                        let (arg, arg_ty) = self.check_expr(ctx, &args[0])?;
+                        if let Some(ty) = arg_ty {
+                            if !matches!(ty, Type::Num | Type::Str) {
+                                ctx.errs.push(err(
+                                    args[0].span,
+                                    &format!("cannot print {}", ty_name(ty)),
+                                ));
+                            }
                         }
                         return Ok(TypedStmt::Print(arg));
+                    }
+                    if name == "matmul_into" {
+                        return self.check_matmul_into(ctx, args, *span);
                     }
                     if Builtin::from_name(name).is_none() {
                         let mut typed_args = Vec::with_capacity(args.len());
                         let mut arg_types = Vec::with_capacity(args.len());
+                        let mut has_poison = false;
                         for a in args {
                             match self.check_expr(ctx, a) {
-                                Ok(t) => {
-                                    arg_types.push(t.ty);
+                                Ok((t, Some(ty))) => {
+                                    arg_types.push(ty);
                                     typed_args.push(t);
                                 }
-                                Err(SemaErr::PendingRet(pid)) if ctx.allow_pending => {
+                                Ok((_, None)) => has_poison = true,
+                                Err(PendingRet(pid)) if ctx.allow_pending => {
                                     ctx.saw_pending_val = true;
-                                    return Err(SemaErr::PendingRet(pid));
+                                    return Err(PendingRet(pid));
                                 }
                                 Err(e) => return Err(e),
                             }
                         }
-                        let (func, ret_ty) = self.specialize_fn(name, &arg_types, expr.span)?;
-                        return Ok(match ret_ty {
-                            None => TypedStmt::VoidCall {
+                        if has_poison {
+                            return Ok(TypedStmt::Expr(dummy_expr()));
+                        }
+                        let (func, ret) = self.specialize_fn(ctx, name, &arg_types, expr.span)?;
+                        return Ok(match ret {
+                            FnRet::Resolved(None) => TypedStmt::VoidCall {
                                 func,
                                 args: typed_args,
                             },
-                            Some(ty) => TypedStmt::Expr(TypedExpr {
+                            FnRet::Resolved(Some(ty)) => TypedStmt::Expr(TypedExpr {
                                 kind: TypedExprKind::Call {
                                     func,
                                     args: typed_args,
                                 },
                                 ty,
                             }),
+                            _ => TypedStmt::Expr(dummy_expr()),
                         });
                     }
                 }
-                Ok(TypedStmt::Expr(self.check_expr(ctx, expr)?))
+                let (te, _) = self.check_expr(ctx, expr)?;
+                Ok(TypedStmt::Expr(te))
             }
         }
+    }
+
+    fn check_matmul_into(
+        &mut self,
+        ctx: &mut ScopeCtx,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedStmt, PendingRet> {
+        let mut typed = Vec::with_capacity(args.len());
+        let mut tys = Vec::with_capacity(args.len());
+        for a in args {
+            let (te, ty) = self.check_expr(ctx, a)?;
+            typed.push(te);
+            tys.push(ty);
+        }
+        if !matches!(args.len(), 4 | 6 | 7) {
+            ctx.errs.push(err(
+                span,
+                &format!("matmul_into expects 4, 6, or 7 arguments, got {}", args.len()),
+            ));
+            return Ok(TypedStmt::Expr(dummy_expr()));
+        }
+        for (i, ty_opt) in tys.iter().enumerate() {
+            if let Some(ty) = ty_opt {
+                if i < 3 {
+                    if !ty.is_vec() {
+                        ctx.errs.push(err(
+                            args[i].span,
+                            &format!("matmul_into argument {} must be vec or vec32, got {}", i + 1, ty_name(*ty)),
+                        ));
+                    }
+                } else if *ty != Type::Num {
+                    ctx.errs.push(err(
+                        args[i].span,
+                        &format!("matmul_into argument {} must be num, got {}", i + 1, ty_name(*ty)),
+                    ));
+                }
+            }
+        }
+        if let (Some(tc), Some(ta), Some(tb)) = (tys[0], tys[1], tys[2]) {
+            if tc.is_vec() && ta.is_vec() && tb.is_vec() && (tc != ta || tc != tb) {
+                ctx.errs.push(err(
+                    span,
+                    &format!(
+                        "matmul_into vector arguments must match, got {}, {}, {}",
+                        ty_name(tc),
+                        ty_name(ta),
+                        ty_name(tb)
+                    ),
+                ));
+            }
+        }
+        let beta = if typed.len() == 7 {
+            typed.pop().unwrap()
+        } else {
+            dummy_expr()
+        };
+        let (m, k, n) = if typed.len() == 4 {
+            let n = typed.pop().unwrap();
+            (n.clone(), n.clone(), n)
+        } else {
+            let n = typed.pop().unwrap();
+            let k = typed.pop().unwrap();
+            let m = typed.pop().unwrap();
+            (m, k, n)
+        };
+        let b = typed.pop().unwrap();
+        let a = typed.pop().unwrap();
+        let c = typed.pop().unwrap();
+        Ok(TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        })
     }
 
     fn expect_type(
@@ -530,139 +674,164 @@ impl<'a> Sema<'a> {
         expr: &Expr,
         expected: Type,
         label: &str,
-    ) -> Result<TypedExpr, SemaErr> {
-        let typed = self.check_expr(ctx, expr)?;
-        if typed.ty != expected {
-            return Err(SemaErr::Fatal(err(
-                expr.span,
-                &format!(
-                    "{label} must be {}, got {}",
-                    ty_name(expected),
-                    ty_name(typed.ty)
-                ),
-            )));
+    ) -> Result<(TypedExpr, Option<Type>), PendingRet> {
+        let (typed, ty_opt) = self.check_expr(ctx, expr)?;
+        if let Some(ty) = ty_opt {
+            if ty != expected {
+                ctx.errs.push(err(
+                    expr.span,
+                    &format!("{label} must be {}, got {}", ty_name(expected), ty_name(ty)),
+                ));
+                return Ok((typed, None));
+            }
         }
-        Ok(typed)
+        Ok((typed, ty_opt))
     }
 
-    fn check_expr(&mut self, ctx: &mut ScopeCtx, expr: &Expr) -> Result<TypedExpr, SemaErr> {
+    fn check_expr(
+        &mut self,
+        ctx: &mut ScopeCtx,
+        expr: &Expr,
+    ) -> Result<(TypedExpr, Option<Type>), PendingRet> {
         match &expr.kind {
-            ExprKind::Num(v) => Ok(TypedExpr {
-                kind: TypedExprKind::Num(*v),
-                ty: Type::Num,
-            }),
-            ExprKind::Str(s) => Ok(TypedExpr {
-                kind: TypedExprKind::Str(s.clone()),
-                ty: Type::Str,
-            }),
+            ExprKind::Num(v) => Ok((
+                TypedExpr {
+                    kind: TypedExprKind::Num(*v),
+                    ty: Type::Num,
+                },
+                Some(Type::Num),
+            )),
+            ExprKind::Str(s) => Ok((
+                TypedExpr {
+                    kind: TypedExprKind::Str(s.clone()),
+                    ty: Type::Str,
+                },
+                Some(Type::Str),
+            )),
             ExprKind::Var(name) => {
-                if let Some(info) = ctx.lookup(name) {
-                    Ok(TypedExpr {
-                        kind: TypedExprKind::Var(info.id),
-                        ty: info.ty,
-                    })
+                if let Some((id, ty_opt, _)) = ctx.lookup(name) {
+                    Ok((
+                        TypedExpr {
+                            kind: TypedExprKind::Var(id),
+                            ty: ty_opt.unwrap_or(Type::Num),
+                        },
+                        ty_opt,
+                    ))
                 } else if ctx.is_pending_var(name) {
-                    Err(SemaErr::PendingRet(FnId(0)))
+                    Err(PendingRet(FnId(0)))
                 } else {
-                    Err(SemaErr::Fatal(err(
-                        expr.span,
-                        &format!("undefined variable '{name}'"),
-                    )))
+                    ctx.errs
+                        .push(err(expr.span, &format!("undefined variable '{name}'")));
+                    Ok((dummy_expr(), None))
                 }
             }
             ExprKind::Index { target, index } => {
-                let target_t = self.check_expr(ctx, target)?;
-                if !target_t.ty.is_vec() {
-                    return Err(SemaErr::Fatal(err(
-                        target.span,
-                        &format!("index target must be vec or vec32, got {}", ty_name(target_t.ty)),
-                    )));
+                let (target_t, target_ty) = self.check_expr(ctx, target)?;
+                let (index_t, index_ty) = self.expect_type(ctx, index, Type::Num, "vector index")?;
+                if let Some(tty) = target_ty {
+                    if !tty.is_vec() {
+                        ctx.errs.push(err(
+                            target.span,
+                            &format!("index target must be vec or vec32, got {}", ty_name(tty)),
+                        ));
+                        return Ok((dummy_expr(), None));
+                    }
                 }
-                let index_t = self.expect_type(ctx, index, Type::Num, "vector index")?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Index {
-                        target: Box::new(target_t),
-                        index: Box::new(index_t),
+                let res_ty = match (target_ty, index_ty) {
+                    (Some(_), Some(_)) => Some(Type::Num),
+                    _ => None,
+                };
+                Ok((
+                    TypedExpr {
+                        kind: TypedExprKind::Index {
+                            target: Box::new(target_t),
+                            index: Box::new(index_t),
+                        },
+                        ty: Type::Num,
                     },
-                    ty: Type::Num,
-                })
+                    res_ty,
+                ))
             }
             ExprKind::Unary { op, expr: inner } => {
                 let label = match op {
                     UnOp::Neg => "unary '-' operand",
                     UnOp::Not => "unary '!' operand",
                 };
-                let inner_t = self.expect_type(ctx, inner, Type::Num, label)?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Unary {
-                        op: *op,
-                        expr: Box::new(inner_t),
+                let (inner_t, inner_ty) = self.expect_type(ctx, inner, Type::Num, label)?;
+                Ok((
+                    TypedExpr {
+                        kind: TypedExprKind::Unary {
+                            op: *op,
+                            expr: Box::new(inner_t),
+                        },
+                        ty: Type::Num,
                     },
-                    ty: Type::Num,
-                })
+                    inner_ty.map(|_| Type::Num),
+                ))
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l = self.check_expr(ctx, lhs)?;
-                let r = self.check_expr(ctx, rhs)?;
-                let ty = match op {
-                    BinOp::Add => match (l.ty, r.ty) {
-                        (Type::Num, Type::Num) => Type::Num,
-                        (Type::Str, Type::Str) => Type::Str,
+                let (l, l_ty) = self.check_expr(ctx, lhs)?;
+                let (r, r_ty) = self.check_expr(ctx, rhs)?;
+                let out_ty = match (l_ty, r_ty) {
+                    (Some(lt), Some(rt)) => match op {
+                        BinOp::Add => match (lt, rt) {
+                            (Type::Num, Type::Num) => Some(Type::Num),
+                            (Type::Str, Type::Str) => Some(Type::Str),
+                            _ => {
+                                ctx.errs.push(err(
+                                    expr.span,
+                                    &format!(
+                                        "cannot apply '+' to {} and {}",
+                                        ty_name(lt),
+                                        ty_name(rt)
+                                    ),
+                                ));
+                                None
+                            }
+                        },
+                        BinOp::Eq | BinOp::Ne => match (lt, rt) {
+                            (Type::Num, Type::Num) | (Type::Str, Type::Str) => Some(Type::Num),
+                            _ => {
+                                ctx.errs.push(err(
+                                    expr.span,
+                                    &format!(
+                                        "cannot compare {} and {}",
+                                        ty_name(lt),
+                                        ty_name(rt)
+                                    ),
+                                ));
+                                None
+                            }
+                        },
                         _ => {
-                            return Err(SemaErr::Fatal(err(
-                                expr.span,
-                                &format!(
-                                    "cannot apply '+' to {} and {}",
-                                    ty_name(l.ty),
-                                    ty_name(r.ty)
-                                ),
-                            )));
+                            if lt != Type::Num || rt != Type::Num {
+                                ctx.errs.push(err(
+                                    expr.span,
+                                    &format!(
+                                        "binary operator requires num operands, got {} and {}",
+                                        ty_name(lt),
+                                        ty_name(rt)
+                                    ),
+                                ));
+                                None
+                            } else {
+                                Some(Type::Num)
+                            }
                         }
                     },
-                    BinOp::Eq | BinOp::Ne => match (l.ty, r.ty) {
-                        (Type::Num, Type::Num) | (Type::Str, Type::Str) => Type::Num,
-                        _ => {
-                            return Err(SemaErr::Fatal(err(
-                                expr.span,
-                                &format!(
-                                    "cannot compare {} and {}",
-                                    ty_name(l.ty),
-                                    ty_name(r.ty)
-                                ),
-                            )));
-                        }
-                    },
-                    BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Mod
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or => {
-                        if l.ty != Type::Num || r.ty != Type::Num {
-                            return Err(SemaErr::Fatal(err(
-                                expr.span,
-                                &format!(
-                                    "binary operator requires num operands, got {} and {}",
-                                    ty_name(l.ty),
-                                    ty_name(r.ty)
-                                ),
-                            )));
-                        }
-                        Type::Num
-                    }
+                    _ => None,
                 };
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op: *op,
-                        lhs: Box::new(l),
-                        rhs: Box::new(r),
+                Ok((
+                    TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            op: *op,
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                        },
+                        ty: out_ty.unwrap_or(Type::Num),
                     },
-                    ty,
-                })
+                    out_ty,
+                ))
             }
             ExprKind::Call { name, args } => self.check_call(ctx, name, args, expr.span),
         }
@@ -674,76 +843,107 @@ impl<'a> Sema<'a> {
         name: &str,
         args: &[Expr],
         span: Span,
-    ) -> Result<TypedExpr, SemaErr> {
+    ) -> Result<(TypedExpr, Option<Type>), PendingRet> {
         let Some(op) = Builtin::from_name(name) else {
             let mut typed_args = Vec::with_capacity(args.len());
             let mut arg_types = Vec::with_capacity(args.len());
+            let mut has_poison = false;
             for a in args {
-                let t = self.check_expr(ctx, a)?;
-                arg_types.push(t.ty);
-                typed_args.push(t);
+                let (t, ty_opt) = self.check_expr(ctx, a)?;
+                if let Some(ty) = ty_opt {
+                    arg_types.push(ty);
+                    typed_args.push(t);
+                } else {
+                    has_poison = true;
+                }
             }
-            let (func, ret_ty) = self.specialize_fn(name, &arg_types, span)?;
-            let Some(ty) = ret_ty else {
-                return Err(SemaErr::Fatal(err(
-                    span,
-                    &format!("void function '{name}' cannot be used as a value"),
-                )));
+            if has_poison {
+                return Ok((dummy_expr(), None));
+            }
+            let (func, ret) = self.specialize_fn(ctx, name, &arg_types, span)?;
+            return match ret {
+                FnRet::Resolved(Some(ty)) => Ok((
+                    TypedExpr {
+                        kind: TypedExprKind::Call {
+                            func,
+                            args: typed_args,
+                        },
+                        ty,
+                    },
+                    Some(ty),
+                )),
+                FnRet::Resolved(None) => {
+                    ctx.errs.push(err(
+                        span,
+                        &format!("void function '{name}' cannot be used as a value"),
+                    ));
+                    Ok((dummy_expr(), None))
+                }
+                _ => Ok((dummy_expr(), None)),
             };
-            return Ok(TypedExpr {
-                kind: TypedExprKind::Call {
-                    func,
-                    args: typed_args,
-                },
-                ty,
-            });
         };
 
-        if op == Builtin::Print {
-            return Err(SemaErr::Fatal(err(
-                span,
-                "print can only be used as a statement",
-            )));
+        if matches!(op, Builtin::Print | Builtin::MatmulInto) {
+            ctx.errs
+                .push(err(span, &format!("{name} can only be used as a statement")));
+            for a in args {
+                let _ = self.check_expr(ctx, a)?;
+            }
+            return Ok((dummy_expr(), None));
         }
 
         if matches!(op, Builtin::Matmul | Builtin::Matmul32) {
-            if args.len() != 3 && args.len() != 5 {
-                return Err(SemaErr::Fatal(err(
-                    span,
-                    &format!("{name} expects 3 or 5 arguments, got {}", args.len()),
-                )));
-            }
+            let mut typed_args = Vec::with_capacity(5);
+            let mut has_poison = false;
             let vec_ty = if op == Builtin::Matmul32 {
                 Type::Vec32
             } else {
                 Type::Vec
             };
-            let mut typed_args = Vec::with_capacity(5);
             for (i, arg) in args.iter().enumerate() {
                 let expected = if i < 2 { vec_ty } else { Type::Num };
-                typed_args.push(self.expect_type(
+                let (t, ty_opt) = self.expect_type(
                     ctx,
                     arg,
                     expected,
                     &format!("{name} argument {}", i + 1),
-                )?);
+                )?;
+                if ty_opt.is_none() {
+                    has_poison = true;
+                }
+                typed_args.push(t);
+            }
+            if args.len() != 3 && args.len() != 5 {
+                ctx.errs.push(err(
+                    span,
+                    &format!("{name} expects 3 or 5 arguments, got {}", args.len()),
+                ));
+                return Ok((dummy_expr(), None));
+            }
+            if has_poison {
+                return Ok((dummy_expr(), None));
             }
             if typed_args.len() == 3 {
                 let n = typed_args[2].clone();
                 typed_args.push(n.clone());
                 typed_args.push(n);
             }
-            return Ok(TypedExpr {
-                kind: TypedExprKind::Builtin {
-                    op,
-                    args: typed_args,
+            return Ok((
+                TypedExpr {
+                    kind: TypedExprKind::Builtin {
+                        op,
+                        args: typed_args,
+                    },
+                    ty: vec_ty,
                 },
-                ty: vec_ty,
-            });
+                Some(vec_ty),
+            ));
         }
 
         let (min_arity, max_arity) = match op {
             Builtin::Clock => (0, 0),
+            Builtin::Rand | Builtin::Randn => (0, 2),
+            Builtin::Rand32 | Builtin::Randn32 | Builtin::Vec | Builtin::Vec32 => (1, 2),
             Builtin::Sqrt
             | Builtin::Abs
             | Builtin::Sin
@@ -753,83 +953,121 @@ impl<'a> Sema<'a> {
             | Builtin::Tanh
             | Builtin::Floor
             | Builtin::Sum
+            | Builtin::Argmax
             | Builtin::Len => (1, 1),
-            Builtin::Vec | Builtin::Vec32 => (1, 2),
             Builtin::Min | Builtin::Max | Builtin::Pow | Builtin::Dot => (2, 2),
-            Builtin::Fma => (3, 3),
-            Builtin::Matmul | Builtin::Matmul32 | Builtin::Print => unreachable!(),
+            Builtin::Fma | Builtin::Transpose => (3, 3),
+            Builtin::Matmul | Builtin::Matmul32 | Builtin::MatmulInto | Builtin::Print => {
+                unreachable!()
+            }
         };
+
+        let mut typed_args = Vec::with_capacity(args.len());
+        let mut arg_tys = Vec::with_capacity(args.len());
+        let mut has_poison = false;
+        for (i, arg) in args.iter().enumerate() {
+            let (t, ty_opt) = self.check_expr(ctx, arg)?;
+            if let Some(ty) = ty_opt {
+                let ok = match op {
+                    Builtin::Dot | Builtin::Sum | Builtin::Argmax => ty.is_vec(),
+                    Builtin::Transpose => {
+                        if i == 0 {
+                            ty.is_vec()
+                        } else {
+                            ty == Type::Num
+                        }
+                    }
+                    Builtin::Len => ty.is_vec() || ty == Type::Str,
+                    _ => ty == Type::Num,
+                };
+                if !ok {
+                    ctx.errs.push(err(
+                        arg.span,
+                        &format!("{name} argument {} has invalid type {}", i + 1, ty_name(ty)),
+                    ));
+                    has_poison = true;
+                }
+            } else {
+                has_poison = true;
+            }
+            arg_tys.push(ty_opt);
+            typed_args.push(t);
+        }
+
         if args.len() < min_arity || args.len() > max_arity {
             let expected = if min_arity == max_arity {
                 format!("{min_arity}")
             } else {
                 format!("{min_arity}..={max_arity}")
             };
-            return Err(SemaErr::Fatal(err(
+            ctx.errs.push(err(
                 span,
                 &format!("{name} expects {expected} argument(s), got {}", args.len()),
-            )));
+            ));
+            return Ok((dummy_expr(), None));
         }
 
-        let mut typed_args = Vec::with_capacity(args.len());
-        for (i, arg) in args.iter().enumerate() {
-            let t = self.check_expr(ctx, arg)?;
-            let ok = match op {
-                Builtin::Dot | Builtin::Sum => t.ty.is_vec(),
-                Builtin::Len => t.ty.is_vec() || t.ty == Type::Str,
-                _ => t.ty == Type::Num,
-            };
-            if !ok {
-                return Err(SemaErr::Fatal(err(
-                    arg.span,
-                    &format!(
-                        "{name} argument {} has invalid type {}",
-                        i + 1,
-                        ty_name(t.ty)
-                    ),
-                )));
+        if op == Builtin::Dot {
+            if let (Some(t0), Some(t1)) = (arg_tys[0], arg_tys[1]) {
+                if t0 != t1 {
+                    ctx.errs.push(err(
+                        span,
+                        &format!(
+                            "dot arguments must have matching vector type, got {} and {}",
+                            ty_name(t0),
+                            ty_name(t1)
+                        ),
+                    ));
+                    has_poison = true;
+                }
             }
-            typed_args.push(t);
         }
 
-        if op == Builtin::Dot && typed_args[0].ty != typed_args[1].ty {
-            return Err(SemaErr::Fatal(err(
-                span,
-                &format!(
-                    "dot arguments must have matching vector type, got {} and {}",
-                    ty_name(typed_args[0].ty),
-                    ty_name(typed_args[1].ty)
-                ),
-            )));
+        if has_poison {
+            return Ok((dummy_expr(), None));
         }
 
         if op == Builtin::Fma {
             let c = typed_args.pop().unwrap();
             let b = typed_args.pop().unwrap();
             let a = typed_args.pop().unwrap();
-            return Ok(TypedExpr {
-                kind: TypedExprKind::Fma {
-                    op: FmaOp::Fmadd,
-                    a: Box::new(a),
-                    b: Box::new(b),
-                    c: Box::new(c),
+            return Ok((
+                TypedExpr {
+                    kind: TypedExprKind::Fma {
+                        op: FmaOp::Fmadd,
+                        a: Box::new(a),
+                        b: Box::new(b),
+                        c: Box::new(c),
+                    },
+                    ty: Type::Num,
                 },
-                ty: Type::Num,
-            });
+                Some(Type::Num),
+            ));
         }
 
         let ty = match op {
             Builtin::Vec => Type::Vec,
-            Builtin::Vec32 => Type::Vec32,
+            Builtin::Vec32 | Builtin::Rand32 | Builtin::Randn32 => Type::Vec32,
+            Builtin::Rand | Builtin::Randn => {
+                if typed_args.is_empty() {
+                    Type::Num
+                } else {
+                    Type::Vec
+                }
+            }
+            Builtin::Transpose => arg_tys[0].unwrap(),
             _ => Type::Num,
         };
-        Ok(TypedExpr {
-            kind: TypedExprKind::Builtin {
-                op,
-                args: typed_args,
+        Ok((
+            TypedExpr {
+                kind: TypedExprKind::Builtin {
+                    op,
+                    args: typed_args,
+                },
+                ty,
             },
-            ty,
-        })
+            Some(ty),
+        ))
     }
 }
 
@@ -887,7 +1125,6 @@ mod tests {
 
     #[test]
     fn check_fn_specialization_recursion_and_errors() {
-        // Monomorphic specialization + recursion before base return + mutual recursion.
         let src = r#"
 fn add(a, b) {
     return a + b
@@ -917,11 +1154,9 @@ print(fact(5))
 print(even(4))
 "#;
         let tp = check(&parse(src).unwrap()).unwrap();
-        // add(Num,Num), add(Str,Str), fact(Num), even(Num), odd(Num), set0(Vec,Num) => 6 specs
         assert_eq!(tp.fns.len(), 6);
         assert!(matches!(tp.stmts[1], TypedStmt::VoidCall { .. }));
 
-        // Error cases
         assert!(check(&parse("fn f() { return }\nlet x = f()").unwrap()).is_err());
         assert!(check(&parse("fn f(x) { if x > 0 { return 1 } }\nlet y = f(1)").unwrap()).is_err());
         assert!(check(&parse("fn f(x) { if x > 0 { return 1 } return \"a\" }\nlet y = f(1)").unwrap()).is_err());
@@ -968,6 +1203,42 @@ print(sin(0) + cos(0) + exp(0) + log(1) + len(c) + len(d) + len(c32) + len(d32) 
     }
 
     #[test]
+    fn check_v5_prng_linalg_and_multi_error_recovery() {
+        let src = r#"
+let r0 = rand() + randn()
+let v = rand(4, 123)
+let vn = randn(4)
+let v32 = rand32(4, 7)
+let vn32 = randn32(4)
+let vt = transpose(v, 2, 2)
+let vt32 = transpose(v32, 2, 2)
+let c = vec32(4)
+matmul_into(c, v32, vt32, 2)
+matmul_into(c, v32, vt32, 2, 2, 2, 0.5)
+print(r0 + argmax(vt) + argmax(vt32) + sum(vn) + sum(vn32))
+"#;
+        let tp = check(&parse(src).unwrap()).unwrap();
+        assert!(matches!(tp.stmts[8], TypedStmt::MatmulInto { .. }));
+        assert!(matches!(tp.stmts[9], TypedStmt::MatmulInto { .. }));
+
+        // Multi-error recovery without poison cascades:
+        let bad = r#"
+let x = "a" + 1
+let y = x + 1
+print(y)
+let c = vec(4)
+let a = vec32(4)
+matmul_into(c, a, a, 2)
+break
+"#;
+        let err = check(&parse(bad).unwrap()).unwrap_err();
+        let lines: Vec<_> = err.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 distinct non-cascading errors, got:\n{err}");
+        assert!(check(&parse("let c = vec(4)\nlet x = matmul_into(c, c, c, 2)").unwrap()).is_err());
+        assert!(check(&parse("let r = rand32()").unwrap()).is_err());
+    }
+
+    #[test]
     fn check_examples_parse_and_typecheck() {
         for path in [
             "examples/bench_math_vs_nonmath.math",
@@ -975,6 +1246,7 @@ print(sin(0) + cos(0) + exp(0) + log(1) + len(c) + len(d) + len(c32) + len(d32) 
             "examples/mlp.math",
             "examples/nbody.math",
             "examples/heat2d.math",
+            "examples/montecarlo.math",
         ] {
             let src = std::fs::read_to_string(path).unwrap();
             let prog = parse(&src).unwrap();

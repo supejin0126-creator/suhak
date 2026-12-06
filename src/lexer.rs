@@ -39,6 +39,7 @@ pub enum TokenKind {
     GtEq,
     AndAnd,
     OrOr,
+    Error,
     Eof,
 }
 
@@ -48,7 +49,17 @@ pub struct Token {
     pub span: Span,
 }
 
+#[cfg(test)]
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    let (tokens, errs) = tokenize_recover(src);
+    if errs.is_empty() {
+        Ok(tokens)
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+pub fn tokenize_recover(src: &str) -> (Vec<Token>, Vec<String>) {
     Lexer::new(src).tokenize()
 }
 
@@ -102,8 +113,9 @@ impl<'a> Lexer<'a> {
         format!("{}:{}: {}", span.line, span.col, msg)
     }
 
-    fn tokenize(mut self) -> Result<Vec<Token>, String> {
+    fn tokenize(mut self) -> (Vec<Token>, Vec<String>) {
         let mut tokens = Vec::new();
+        let mut errs = Vec::new();
         loop {
             self.skip_ws_and_comments();
             let span = self.span();
@@ -112,128 +124,138 @@ impl<'a> Lexer<'a> {
                     kind: TokenKind::Eof,
                     span,
                 });
-                return Ok(tokens);
+                return (tokens, errs);
             };
-            let kind = match ch {
-                '0'..='9' => self.lex_number(span)?,
-                '"' => self.lex_string(span)?,
-                c if c.is_ascii_alphabetic() || c == '_' => self.lex_ident(),
+            let res = match ch {
+                '0'..='9' => self.lex_number(span),
+                '"' => self.lex_string(span),
+                c if c.is_ascii_alphabetic() || c == '_' => Ok(self.lex_ident()),
                 '(' => {
                     self.bump();
-                    TokenKind::LParen
+                    Ok(TokenKind::LParen)
                 }
                 ')' => {
                     self.bump();
-                    TokenKind::RParen
+                    Ok(TokenKind::RParen)
                 }
                 '{' => {
                     self.bump();
-                    TokenKind::LBrace
+                    Ok(TokenKind::LBrace)
                 }
                 '}' => {
                     self.bump();
-                    TokenKind::RBrace
+                    Ok(TokenKind::RBrace)
                 }
                 '[' => {
                     self.bump();
-                    TokenKind::LBracket
+                    Ok(TokenKind::LBracket)
                 }
                 ']' => {
                     self.bump();
-                    TokenKind::RBracket
+                    Ok(TokenKind::RBracket)
                 }
                 ',' => {
                     self.bump();
-                    TokenKind::Comma
+                    Ok(TokenKind::Comma)
                 }
                 ';' => {
                     self.bump();
-                    TokenKind::Semi
+                    Ok(TokenKind::Semi)
                 }
                 '+' => {
                     self.bump();
-                    TokenKind::Plus
+                    Ok(TokenKind::Plus)
                 }
                 '-' => {
                     self.bump();
-                    TokenKind::Minus
+                    Ok(TokenKind::Minus)
                 }
                 '*' => {
                     self.bump();
-                    TokenKind::Star
+                    Ok(TokenKind::Star)
                 }
                 '/' => {
                     self.bump();
-                    TokenKind::Slash
+                    Ok(TokenKind::Slash)
                 }
                 '%' => {
                     self.bump();
-                    TokenKind::Percent
+                    Ok(TokenKind::Percent)
                 }
                 '.' => {
                     self.bump();
                     if self.peek() == Some('.') {
                         self.bump();
-                        TokenKind::DotDot
+                        Ok(TokenKind::DotDot)
                     } else {
-                        return Err(self.err(span, "unexpected '.'"));
+                        Err(self.err(span, "unexpected '.'"))
                     }
                 }
                 '=' => {
                     self.bump();
                     if self.peek() == Some('=') {
                         self.bump();
-                        TokenKind::EqEq
+                        Ok(TokenKind::EqEq)
                     } else {
-                        TokenKind::Eq
+                        Ok(TokenKind::Eq)
                     }
                 }
                 '!' => {
                     self.bump();
                     if self.peek() == Some('=') {
                         self.bump();
-                        TokenKind::BangEq
+                        Ok(TokenKind::BangEq)
                     } else {
-                        TokenKind::Bang
+                        Ok(TokenKind::Bang)
                     }
                 }
                 '&' => {
                     self.bump();
                     if self.peek() == Some('&') {
                         self.bump();
-                        TokenKind::AndAnd
+                        Ok(TokenKind::AndAnd)
                     } else {
-                        return Err(self.err(span, "unexpected '&' (use '&&')"));
+                        Err(self.err(span, "unexpected '&' (use '&&')"))
                     }
                 }
                 '|' => {
                     self.bump();
                     if self.peek() == Some('|') {
                         self.bump();
-                        TokenKind::OrOr
+                        Ok(TokenKind::OrOr)
                     } else {
-                        return Err(self.err(span, "unexpected '|' (use '||')"));
+                        Err(self.err(span, "unexpected '|' (use '||')"))
                     }
                 }
                 '<' => {
                     self.bump();
                     if self.peek() == Some('=') {
                         self.bump();
-                        TokenKind::LtEq
+                        Ok(TokenKind::LtEq)
                     } else {
-                        TokenKind::Lt
+                        Ok(TokenKind::Lt)
                     }
                 }
                 '>' => {
                     self.bump();
                     if self.peek() == Some('=') {
                         self.bump();
-                        TokenKind::GtEq
+                        Ok(TokenKind::GtEq)
                     } else {
-                        TokenKind::Gt
+                        Ok(TokenKind::Gt)
                     }
                 }
-                other => return Err(self.err(span, &format!("unexpected character '{other}'"))),
+                other => {
+                    self.bump();
+                    Err(self.err(span, &format!("unexpected character '{other}'")))
+                }
+            };
+            let kind = match res {
+                Ok(k) => k,
+                Err(e) => {
+                    errs.push(e);
+                    TokenKind::Error
+                }
             };
             tokens.push(Token { kind, span });
         }

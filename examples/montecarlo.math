@@ -1,0 +1,53 @@
+// GPU Monte Carlo simulation: Pi estimation + European Call Option pricing (Black-Scholes)
+// Uses parallel stateless PRNG (`rand32`, `randn32`) + branchless fused CUDA ReduceSum
+
+let n = 4000000
+
+// Warmup CUDA module & PRNG kernels once
+let wu = rand32(100000, 1)
+let wz = randn32(100000, 2)
+let wsum = sum(wu) + sum(wz)
+
+// 1. Monte Carlo Pi (4M samples in VRAM)
+let t0 = clock()
+let u = rand32(n, 101)
+let v = rand32(n, 202)
+let hits = 0.0
+for i in 0..n {
+    let r2 = u[i] * u[i] + v[i] * v[i]
+    hits = hits + max(0.0, 1.0 - floor(r2))
+}
+let pi_est = 4.0 * hits / n
+let t1 = clock()
+
+// 2. European Call Option Pricing via Geometric Brownian Motion (4M paths)
+// S0=100, K=105, r=0.05, sigma=0.20, T=1.0 (analytic Black-Scholes ~= 8.0214)
+let s0 = 100.0
+let strike = 105.0
+let r = 0.05
+let sigma = 0.20
+let cap_t = 1.0
+let drift = (r - 0.5 * sigma * sigma) * cap_t
+let vol = sigma * sqrt(cap_t)
+let disc = exp(-r * cap_t)
+
+let t2 = clock()
+let z = randn32(n, 303)
+let payoff_sum = 0.0
+for i in 0..n {
+    let st = s0 * exp(drift + vol * z[i])
+    payoff_sum = payoff_sum + max(st - strike, 0.0)
+}
+let call_price = disc * (payoff_sum / n)
+let t3 = clock()
+
+print("montecarlo N:")
+print(n)
+print("pi_est (expect ~3.1416):")
+print(pi_est + 0.0 * wsum)
+print("pi_ms:")
+print((t1 - t0) * 1000.0)
+print("call_price (analytic ~8.0214):")
+print(call_price)
+print("option_ms:")
+print((t3 - t2) * 1000.0)

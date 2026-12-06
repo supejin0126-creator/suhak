@@ -1,4 +1,4 @@
-"""Head-to-head benchmark: `suhak` v4 (AVX2/MT/CUDA/WMMA + Fusion + --strict-fp32) vs NumPy 2.4, rustc -O3, and Python 3.11."""
+"""Head-to-head benchmark: `suhak` v5 (--fp16-tc / TF32 WMMA / --strict-fp32 / Fusion) vs NumPy 2.4, rustc -O3, and Python 3.11."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ FUSE_N, FUSE_REPS = 2_000_000, 25
 MM512_REPS = 5
 MM1024_F64_REPS = 3
 MM1024_F32_REPS = 10
+MM2048_F32_REPS = 5
 PY_MM_N = 128
 NONMATH_ITERS = 100_000
 
@@ -57,7 +58,7 @@ for r in 0..{V32_REPS} {{
 }}
 let t3 = clock()
 
-// 1c. Fused multi-op vector pipeline: tmp = 1.5*u + v; out = tanh(tmp)*0.5 + tmp; acc += out*u (8 FLOPs/elem)
+// 1c. Fused multi-op vector pipeline: tmp = 1.5*u + v; out = tanh(tmp)*0.5 + tmp; acc += out*u
 let fn_len = {FUSE_N}
 let fu = vec(fn_len, 0.4)
 let fv = vec(fn_len, 0.2)
@@ -102,7 +103,7 @@ for r in 0..{MM512_REPS} {{
 }}
 let t7 = clock()
 
-// 3. Matmul 1024x1024 f64 & f32 (WMMA Tensor Core vs --strict-fp32)
+// 3. Matmul 1024x1024 f64
 let a1024_64 = vec(1024 * 1024, 0.5)
 let b1024_64 = vec(1024 * 1024, 0.25)
 let t8 = clock()
@@ -112,18 +113,6 @@ for r in 0..{MM1024_F64_REPS} {{
     s1024_64 = sum(c)
 }}
 let t9 = clock()
-
-let a1024_32 = vec32(1024 * 1024, 0.5)
-let b1024_32 = vec32(1024 * 1024, 0.25)
-let w1024_32 = matmul32(a1024_32, b1024_32, 1024)
-let w1024_0 = w1024_32[0]
-let t10 = clock()
-let s1024_32 = 0.0
-for r in 0..{MM1024_F32_REPS} {{
-    let c = matmul32(a1024_32, b1024_32, 1024)
-    s1024_32 = sum(c)
-}}
-let t11 = clock()
 
 print(t1 - t0)
 print(acc64 + 0.0 * w64)
@@ -137,24 +126,38 @@ print(t7 - t6)
 print(s512_32 + 0.0 * wm32_0)
 print(t9 - t8)
 print(s1024_64)
-print(t11 - t10)
-print(s1024_32 + 0.0 * w1024_0)
 """
 
-SUHAK_STRICT_MM32_SRC = f"""
-let a = vec32(1024 * 1024, 0.5)
-let b = vec32(1024 * 1024, 0.25)
-let w = matmul32(a, b, 1024)
-let w0 = w[0]
+SUHAK_MM32_MODES_SRC = f"""
+// In-place matmul_into eliminates alloc/free overhead to measure pure kernel + WMMA throughput
+let a1024 = vec32(1024 * 1024, 0.5)
+let b1024 = vec32(1024 * 1024, 0.25)
+let c1024 = vec32(1024 * 1024, 0.0)
+matmul_into(c1024, a1024, b1024, 1024)
+let w1024 = c1024[0]
 let t0 = clock()
-let s = 0.0
 for r in 0..{MM1024_F32_REPS} {{
-    let c = matmul32(a, b, 1024)
-    s = sum(c)
+    matmul_into(c1024, a1024, b1024, 1024)
 }}
+let s1024 = sum(c1024)
 let t1 = clock()
+
+let a2048 = vec32(2048 * 2048, 0.5)
+let b2048 = vec32(2048 * 2048, 0.25)
+let c2048 = vec32(2048 * 2048, 0.0)
+matmul_into(c2048, a2048, b2048, 2048)
+let w2048 = c2048[0]
+let t2 = clock()
+for r in 0..{MM2048_F32_REPS} {{
+    matmul_into(c2048, a2048, b2048, 2048)
+}}
+let s2048 = sum(c2048)
+let t3 = clock()
+
 print(t1 - t0)
-print(s + 0.0 * w0)
+print(s1024 + 0.0 * w1024)
+print(t3 - t2)
+print(s2048 + 0.0 * w2048)
 """
 
 SUHAK_NONMATH_SRC = f"""
@@ -381,14 +384,16 @@ def bench_numpy() -> dict[str, tuple[float, float]] | None:
         ("m512_32", 512, np.float32, MM512_REPS),
         ("m1024_64", 1024, np.float64, MM1024_F64_REPS),
         ("m1024_32", 1024, np.float32, MM1024_F32_REPS),
+        ("m2048_32", 2048, np.float32, MM2048_F32_REPS),
     ]:
         ma = np.full((n, n), 0.5, dtype=dtype)
         mb = np.full((n, n), 0.25, dtype=dtype)
-        _ = float((ma @ mb).sum())
+        mc = np.empty((n, n), dtype=dtype)
+        np.matmul(ma, mb, out=mc)
         t0 = time.perf_counter()
-        s = 0.0
         for _ in range(reps):
-            s = float((ma @ mb).sum())
+            np.matmul(ma, mb, out=mc)
+        s = float(mc.sum())
         out[key] = (time.perf_counter() - t0, s)
 
     return out
@@ -413,9 +418,11 @@ def main() -> int:
         math_exe = tmp_dir / "math_suhak.exe"
         math_src.write_text(SUHAK_MATH_SRC, encoding="utf-8")
 
-        strict_src = tmp_dir / "strict_mm32.math"
-        strict_exe = tmp_dir / "strict_mm32.exe"
-        strict_src.write_text(SUHAK_STRICT_MM32_SRC, encoding="utf-8")
+        mm_src = tmp_dir / "mm32.math"
+        mm_src.write_text(SUHAK_MM32_MODES_SRC, encoding="utf-8")
+        mm_tf32_exe = tmp_dir / "mm_tf32.exe"
+        mm_fp16_exe = tmp_dir / "mm_fp16.exe"
+        mm_strict_exe = tmp_dir / "mm_strict.exe"
 
         str_src = tmp_dir / "nonmath.math"
         str_exe = tmp_dir / "nonmath_suhak.exe"
@@ -423,7 +430,9 @@ def main() -> int:
 
         t_b0 = time.perf_counter()
         run([str(suhak_bin), "build", str(math_src), "-o", str(math_exe)])
-        run([str(suhak_bin), "build", str(strict_src), "-o", str(strict_exe), "--strict-fp32"])
+        run([str(suhak_bin), "build", str(mm_src), "-o", str(mm_tf32_exe)])
+        run([str(suhak_bin), "build", str(mm_src), "-o", str(mm_fp16_exe), "--fp16-tc"])
+        run([str(suhak_bin), "build", str(mm_src), "-o", str(mm_strict_exe), "--strict-fp32"])
         run([str(suhak_bin), "build", str(str_src), "-o", str(str_exe)])
         build_ms = (time.perf_counter() - t_b0) * 1000.0
 
@@ -435,10 +444,15 @@ def main() -> int:
             "m512_64": (ml[6], ml[7]),
             "m512_32": (ml[8], ml[9]),
             "m1024_64": (ml[10], ml[11]),
-            "m1024_32": (ml[12], ml[13]),
         }
-        stl = [float(x) for x in run([str(strict_exe)]).splitlines()]
-        suhak_strict = (stl[0], stl[1])
+
+        mm_modes = {}
+        for label, exe in [("tf32", mm_tf32_exe), ("fp16", mm_fp16_exe), ("strict", mm_strict_exe)]:
+            vals = [float(x) for x in run([str(exe)]).splitlines()]
+            mm_modes[label] = {
+                "m1024_32": (vals[0], vals[1]),
+                "m2048_32": (vals[2], vals[3]),
+            }
 
         sl = [float(x) for x in run([str(str_exe)]).splitlines()]
         suhak_str_dt, suhak_str_acc = sl[0], sl[1]
@@ -477,8 +491,8 @@ def main() -> int:
             }
 
         np_ver = f"NumPy {np.__version__}" if np is not None else "NumPy (missing)"
-        print(f"\nsuhak compile time (3 programs): {build_ms:.1f} ms")
-        print("=" * 78)
+        print(f"\nsuhak compile time (5 programs): {build_ms:.1f} ms")
+        print("=" * 80)
 
         sections = [
             (
@@ -523,24 +537,12 @@ def main() -> int:
                 MM1024_F64_REPS,
                 None,
             ),
-            (
-                f"3b. Matmul 1024x1024 FP32 WMMA ({MM1024_F32_REPS} reps = {MM1024_F32_REPS*2*1024**3/1e9:.2f} GFLOPs)",
-                "m1024_32",
-                MM1024_F32_REPS * 2.0 * 1024**3,
-                MM1024_F32_REPS,
-                None,
-            ),
         ]
 
         for title, key, flops, rs_scale, py_flops_per_s in sections:
             s_dt, s_chk = suhak[key]
             print(title)
             print(f"   suhak            : {s_dt*1000:8.3f} ms  ({fmt_rate(flops, s_dt)})  chk={s_chk:.1f}")
-            if key == "m1024_32":
-                st_dt, st_chk = suhak_strict
-                print(
-                    f"   suhak --strict32 : {st_dt*1000:8.3f} ms  ({fmt_rate(flops, st_dt)})  chk={st_chk:.1f}  [WMMA {st_dt/s_dt:.2f}x]"
-                )
             if np_res is not None:
                 n_dt, n_chk = np_res[key]
                 ratio = (flops / s_dt) / (flops / n_dt)
@@ -560,7 +562,28 @@ def main() -> int:
                 print(
                     f"   Python 3.11 (est): {py_est_ms:8.1f} ms  ({py_flops_per_s/1e9:6.4f} GFLOPS)  [suhak {ratio:,.1f}x]"
                 )
-            print("-" * 78)
+            print("-" * 80)
+
+        for key, n, reps in [("m1024_32", 1024, MM1024_F32_REPS), ("m2048_32", 2048, MM2048_F32_REPS)]:
+            flops = reps * 2.0 * (n ** 3)
+            fp16_dt, fp16_chk = mm_modes["fp16"][key]
+            tf32_dt, tf32_chk = mm_modes["tf32"][key]
+            str_dt, str_chk = mm_modes["strict"][key]
+            print(f"3b. Matmul {n}x{n} FP32 Modes ({reps} reps = {flops/1e9:.2f} GFLOPs)")
+            print(f"   suhak --fp16-tc  : {fp16_dt*1000:8.3f} ms  ({fmt_rate(flops, fp16_dt)})  chk={fp16_chk:.1f}")
+            print(f"   suhak TF32 WMMA  : {tf32_dt*1000:8.3f} ms  ({fmt_rate(flops, tf32_dt)})  chk={tf32_chk:.1f}")
+            print(f"   suhak --strict32 : {str_dt*1000:8.3f} ms  ({fmt_rate(flops, str_dt)})  chk={str_chk:.1f}")
+            if np_res is not None:
+                n_dt, n_chk = np_res[key]
+                print(
+                    f"   {np_ver:<16} : {n_dt*1000:8.3f} ms  ({fmt_rate(flops, n_dt)})  chk={n_chk:.1f}  [fp16 {n_dt/fp16_dt:.2f}x / tf32 {n_dt/tf32_dt:.2f}x]"
+                )
+            if rs_res is not None and key in rs_res:
+                r_dt = rs_res[key][0] * reps
+                print(
+                    f"   rustc -O3 native : {r_dt*1000:8.3f} ms  ({fmt_rate(flops, r_dt)})  [fp16 {r_dt/fp16_dt:.1f}x / tf32 {r_dt/tf32_dt:.1f}x]"
+                )
+            print("-" * 80)
 
         print(f"4. Non-math strings ({NONMATH_ITERS:,}x concat + eq + len)")
         print(f"   suhak            : {suhak_str_dt*1000:8.2f} ms  acc={suhak_str_acc:.0f}")
@@ -568,7 +591,7 @@ def main() -> int:
         print(
             f"   -> suhak non-math vs Python: {suhak_str_dt / py_str_dt:.2f}x slower (Python {py_str_dt / suhak_str_dt:.3f}x speed)"
         )
-        print("=" * 78)
+        print("=" * 80)
     return 0
 
 

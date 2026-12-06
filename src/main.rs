@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::ast::CompileOptions;
+use crate::ast::{CompileOptions, Matmul32Mode};
 
-const USAGE: &str = "usage:\n  suhak build <in.math> [-o <out.exe>] [--dump-ir] [--dump-ptx] [--trace-tier] [--strict-fp32]\n  suhak run <in.math> [--dump-ir] [--dump-ptx] [--trace-tier] [--strict-fp32]";
+const USAGE: &str = "usage:\n  suhak check <in.math>\n  suhak build <in.math> [-o <out.exe>] [--dump-ir] [--dump-ptx] [--trace-tier] [--fp16-tc | --strict-fp32]\n  suhak run <in.math> [--dump-ir] [--dump-ptx] [--trace-tier] [--fp16-tc | --strict-fp32]";
 
 struct TempFile(PathBuf);
 
@@ -37,6 +37,8 @@ struct ParsedArgs {
 fn parse_args(args: &[String], allow_output: bool) -> Result<ParsedArgs, String> {
     let mut parsed = ParsedArgs::default();
     let mut has_input = false;
+    let mut saw_fp16 = false;
+    let mut saw_strict = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -50,7 +52,8 @@ fn parse_args(args: &[String], allow_output: bool) -> Result<ParsedArgs, String>
             "--dump-ir" => parsed.dump_ir = true,
             "--dump-ptx" => parsed.dump_ptx = true,
             "--trace-tier" => parsed.opts.trace_tier = true,
-            "--strict-fp32" => parsed.opts.strict_fp32 = true,
+            "--fp16-tc" => saw_fp16 = true,
+            "--strict-fp32" => saw_strict = true,
             s if s.starts_with('-') || has_input => return Err(USAGE.into()),
             s => {
                 parsed.input = PathBuf::from(s);
@@ -62,15 +65,28 @@ fn parse_args(args: &[String], allow_output: bool) -> Result<ParsedArgs, String>
     if !has_input {
         return Err(USAGE.into());
     }
+    if saw_fp16 && saw_strict {
+        return Err("cannot combine --fp16-tc and --strict-fp32".into());
+    }
+    parsed.opts.matmul32_mode = if saw_fp16 {
+        Matmul32Mode::Fp16Wmma
+    } else if saw_strict {
+        Matmul32Mode::StrictFp32
+    } else {
+        Matmul32Mode::Tf32Wmma
+    };
     Ok(parsed)
 }
 
-fn compile_file(parsed: &ParsedArgs) -> Result<Vec<u8>, String> {
-    let path: &Path = &parsed.input;
+fn check_file(path: &Path) -> Result<ast::TypedProgram, String> {
     let src =
         fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let ast = parser::parse(&src)?;
-    let typed = sema::check(&ast)?;
+    sema::check(&ast)
+}
+
+fn compile_file(parsed: &ParsedArgs) -> Result<Vec<u8>, String> {
+    let typed = check_file(&parsed.input)?;
     let optimized = opt::optimize(typed);
     if parsed.dump_ir {
         eprint!("{}", ast::dump_ir(&optimized));
@@ -84,6 +100,14 @@ fn compile_file(parsed: &ParsedArgs) -> Result<Vec<u8>, String> {
         }
     }
     codegen::compile(&optimized, parsed.opts)
+}
+
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(USAGE.into());
+    }
+    check_file(Path::new(&args[0]))?;
+    Ok(())
 }
 
 fn cmd_build(args: &[String]) -> Result<(), String> {
@@ -123,6 +147,10 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
 
 fn run_cli(args: &[String]) -> Result<i32, String> {
     match args.first().map(String::as_str) {
+        Some("check") => {
+            cmd_check(&args[1..])?;
+            Ok(0)
+        }
         Some("build") => {
             cmd_build(&args[1..])?;
             Ok(0)

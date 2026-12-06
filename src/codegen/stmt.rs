@@ -287,6 +287,61 @@ impl<'a> Compiler<'a> {
                     self.emit_release_rcx(e.ty);
                 }
             }
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => {
+                let sc = self.eval_off(0);
+                let sa = self.eval_off(1);
+                let sb = self.eval_off(2);
+                let sm = self.eval_off(3);
+                let sk = self.eval_off(4);
+                let sn = self.eval_off(5);
+                let own_c = self.eval_ptr_borrow(c, 0);
+                self.a.mov_mr(RBP, sc, RAX);
+                let own_a = self.eval_ptr_borrow(a, 1);
+                self.a.mov_mr(RBP, sa, RAX);
+                let own_b = self.eval_ptr_borrow(b, 2);
+                self.a.mov_mr(RBP, sb, RAX);
+                self.eval_i64(m, 0, 3);
+                self.a.mov_mr(RBP, sm, RAX);
+                self.eval_i64(k, 0, 4);
+                self.a.mov_mr(RBP, sk, RAX);
+                self.eval_i64(n, 0, 5);
+                self.a.mov_mr(RBP, sn, RAX);
+                self.eval_num(beta, 0, 6);
+                self.a.vmovsd_store(MemBase::Reg(RSP), 48, 0);
+                self.a.mov_rm(RAX, RBP, sk);
+                self.a.mov_mr(RSP, 32, RAX);
+                self.a.mov_rm(RAX, RBP, sn);
+                self.a.mov_mr(RSP, 40, RAX);
+                self.a.mov_rm(RCX, RBP, sc);
+                self.a.mov_rm(RDX, RBP, sa);
+                self.a.mov_rm(R8, RBP, sb);
+                self.a.mov_rm(R9, RBP, sm);
+                if c.ty == Type::Vec32 {
+                    self.a.call_lbl(self.rt.matmul32_into);
+                } else {
+                    self.a.call_lbl(self.rt.matmul_into);
+                }
+                if own_c {
+                    self.a.mov_rm(RCX, RBP, sc);
+                    self.emit_release_rcx(c.ty);
+                }
+                if own_a {
+                    self.a.mov_rm(RCX, RBP, sa);
+                    self.emit_release_rcx(a.ty);
+                }
+                if own_b {
+                    self.a.mov_rm(RCX, RBP, sb);
+                    self.emit_release_rcx(b.ty);
+                }
+            }
             TypedStmt::VecLoop(plan) => {
                 self.emit_vec_plan(plan);
             }
@@ -534,6 +589,57 @@ impl<'a> Compiler<'a> {
                         self.a.mov_rm(RCX, RBP, sb);
                         self.emit_release_rcx(args[1].ty);
                     }
+                    self.a.mov_rm(RAX, RBP, sr);
+                }
+            }
+            TypedExprKind::Builtin {
+                op: op @ (Builtin::Rand | Builtin::Randn | Builtin::Rand32 | Builtin::Randn32),
+                args,
+            } => {
+                self.eval_i64(&args[0], 0, spill_depth);
+                let sn = self.eval_off(spill_depth);
+                self.a.mov_mr(RBP, sn, RAX);
+                if args.len() >= 2 {
+                    self.eval_i64(&args[1], 0, spill_depth + 1);
+                    self.a.mov_rr(RDX, RAX);
+                } else {
+                    self.a.mov_ri32(RDX, 1);
+                    self.a.lea_rip(RCX, Target::Data(DATA_RNG_CTR));
+                    self.a.lock_xadd_mr(RCX, 0, RDX);
+                }
+                self.a.mov_rm(RCX, RBP, sn);
+                let helper = match op {
+                    Builtin::Rand => self.rt.rand_vec,
+                    Builtin::Randn => self.rt.randn_vec,
+                    Builtin::Rand32 => self.rt.rand32_vec,
+                    Builtin::Randn32 => self.rt.randn32_vec,
+                    _ => unreachable!(),
+                };
+                self.a.call_lbl(helper);
+            }
+            TypedExprKind::Builtin {
+                op: Builtin::Transpose,
+                args,
+            } => {
+                let sa = self.eval_off(spill_depth);
+                let sr = self.eval_off(spill_depth + 1);
+                let own_a = self.eval_ptr_borrow(&args[0], spill_depth);
+                self.a.mov_mr(RBP, sa, RAX);
+                self.eval_i64(&args[1], 0, spill_depth + 1);
+                self.a.mov_mr(RBP, sr, RAX);
+                self.eval_i64(&args[2], 0, spill_depth + 2);
+                self.a.mov_rr(R8, RAX);
+                self.a.mov_rm(RCX, RBP, sa);
+                self.a.mov_rm(RDX, RBP, sr);
+                if args[0].ty == Type::Vec32 {
+                    self.a.call_lbl(self.rt.transpose32);
+                } else {
+                    self.a.call_lbl(self.rt.transpose);
+                }
+                if own_a {
+                    self.a.mov_mr(RBP, sr, RAX);
+                    self.a.mov_rm(RCX, RBP, sa);
+                    self.emit_release_rcx(args[0].ty);
                     self.a.mov_rm(RAX, RBP, sr);
                 }
             }
@@ -866,18 +972,21 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                Builtin::Sum => {
+                Builtin::Sum | Builtin::Argmax => {
                     let own = self.eval_ptr_borrow(&args[0], spill_depth);
                     let sp = self.eval_off(spill_depth);
                     if own {
                         self.a.mov_mr(RBP, sp, RAX);
                     }
                     self.a.mov_rr(RCX, RAX);
-                    if args[0].ty == Type::Vec32 {
-                        self.a.call_lbl(self.rt.sum32);
-                    } else {
-                        self.a.call_lbl(self.rt.sum);
-                    }
+                    let helper = match (op, args[0].ty == Type::Vec32) {
+                        (Builtin::Sum, true) => self.rt.sum32,
+                        (Builtin::Sum, false) => self.rt.sum,
+                        (Builtin::Argmax, true) => self.rt.argmax32,
+                        (Builtin::Argmax, false) => self.rt.argmax,
+                        _ => unreachable!(),
+                    };
+                    self.a.call_lbl(helper);
                     if own {
                         let sres = self.eval_off(spill_depth + 1);
                         self.a.vmovsd_store(MemBase::Reg(RBP), sres, 0);
@@ -885,6 +994,18 @@ impl<'a> Compiler<'a> {
                         self.emit_release_rcx(args[0].ty);
                         self.a.vmovsd_load(dst, MemBase::Reg(RBP), sres);
                     } else if dst != 0 {
+                        self.a.vmovapd_rr(dst, 0, false);
+                    }
+                }
+                Builtin::Rand => {
+                    self.a.call_lbl(self.rt.rand_num);
+                    if dst != 0 {
+                        self.a.vmovapd_rr(dst, 0, false);
+                    }
+                }
+                Builtin::Randn => {
+                    self.a.call_lbl(self.rt.randn_num);
+                    if dst != 0 {
                         self.a.vmovapd_rr(dst, 0, false);
                     }
                 }
@@ -947,8 +1068,12 @@ impl<'a> Compiler<'a> {
                 }
                 Builtin::Vec
                 | Builtin::Vec32
+                | Builtin::Rand32
+                | Builtin::Randn32
+                | Builtin::Transpose
                 | Builtin::Matmul
                 | Builtin::Matmul32
+                | Builtin::MatmulInto
                 | Builtin::Print => unreachable!(),
             },
             TypedExprKind::Fma { op, a, b, c } => {

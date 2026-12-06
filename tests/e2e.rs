@@ -3,10 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
-static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 fn suhak_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_suhak"))
@@ -496,8 +494,8 @@ print(dot(a, b))
     assert!(!mismatch.status.success());
 }
 
-fn count_suhak_temps() -> usize {
-    fs::read_dir(env::temp_dir())
+fn count_suhak_temps_in(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| {
@@ -510,12 +508,12 @@ fn count_suhak_temps() -> usize {
 
 #[test]
 fn cli_run_and_compile_errors_cleanup() {
-    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("cli");
     let ok_path = dir.write("ok.math", "print(7 * 6)\n");
-    let before = count_suhak_temps();
 
     let out = Command::new(suhak_bin())
+        .env("TEMP", &dir.0)
+        .env("TMP", &dir.0)
         .arg("run")
         .arg(&ok_path)
         .output()
@@ -523,10 +521,12 @@ fn cli_run_and_compile_errors_cleanup() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_num_eq(stdout.trim(), 42.0, 1e-9);
-    assert_eq!(before, count_suhak_temps(), "temp exe leaked in %TEMP%");
+    assert_eq!(0, count_suhak_temps_in(&dir.0), "temp exe leaked in TEMP");
 
     let bad_path = dir.write("bad.math", "let x = \"a\" + 1\n");
     let bad = Command::new(suhak_bin())
+        .env("TEMP", &dir.0)
+        .env("TMP", &dir.0)
         .arg("run")
         .arg(&bad_path)
         .output()
@@ -537,14 +537,16 @@ fn cli_run_and_compile_errors_cleanup() {
 
     let rt_err_path = dir.write("rt_err.math", "let v = vec(2, 1.0)\nprint(v[9])\n");
     let rt_err = Command::new(suhak_bin())
+        .env("TEMP", &dir.0)
+        .env("TMP", &dir.0)
         .arg("run")
         .arg(&rt_err_path)
         .output()
         .unwrap();
     assert!(!rt_err.status.success());
     assert_eq!(
-        before,
-        count_suhak_temps(),
+        0,
+        count_suhak_temps_in(&dir.0),
         "temp exe leaked after runtime failure"
     );
 }
@@ -820,9 +822,9 @@ print(sum(y))
     assert_num_eq(&out_lines[1], 1024.0 * 7.0, 1e-2);
 
     // 3. `suhak run` with diagnostic flags forwards stderr & cleans up temp exe
-    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let before = count_suhak_temps();
     let run_cli = Command::new(suhak_bin())
+        .env("TEMP", &dir.0)
+        .env("TMP", &dir.0)
         .args(["run", math_path.to_str().unwrap(), "--dump-ir", "--trace-tier"])
         .output()
         .unwrap();
@@ -830,7 +832,7 @@ print(sum(y))
     let r_err = String::from_utf8_lossy(&run_cli.stderr);
     assert!(r_err.contains("VecPlan<f32>"));
     assert!(r_err.contains("CPU-") || r_err.contains("GPU-PTX"));
-    assert_eq!(before, count_suhak_temps(), "temp exe leaked after diag run");
+    assert_eq!(0, count_suhak_temps_in(&dir.0), "temp exe leaked after diag run");
 }
 
 #[test]
@@ -1097,22 +1099,23 @@ print(c[n * n - 1])
 
 #[test]
 fn v4_examples_demos_run_and_verify() {
-    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for (path, strict, expect_idx, expect_val, tol) in [
-        ("examples/mlp.math", false, 7usize, 256.0_f64, 0.5_f64),
-        ("examples/mlp.math", true, 7usize, 256.0_f64, 1e-3_f64),
-        ("examples/heat2d.math", false, 2usize, 300.0_f64, 299.0_f64),
-        ("examples/nbody.math", false, 7usize, 0.0_f64, 1e-2_f64),
+    for (path, extra, expect_idx, expect_val, tol) in [
+        ("examples/heat2d.math", None, 2usize, 300.0_f64, 299.0_f64),
+        ("examples/nbody.math", None, 7usize, 0.0_f64, 1e-2_f64),
+        ("examples/montecarlo.math", None, 3usize, std::f64::consts::PI, 0.01_f64),
+        ("examples/montecarlo.math", None, 7usize, 8.0214_f64, 0.08_f64),
+        ("examples/matmul.math", Some("--fp16-tc"), 11usize, 138.0_f64, 0.5_f64),
+        ("examples/matmul.math", Some("--fp16-tc"), 12usize, 4.0_f64, 1e-3_f64),
     ] {
         let mut cmd = Command::new(suhak_bin());
         cmd.arg("run").arg(path);
-        if strict {
-            cmd.arg("--strict-fp32");
+        if let Some(flag) = extra {
+            cmd.arg(flag);
         }
         let out = cmd.output().unwrap();
         assert!(
             out.status.success(),
-            "{path} (strict={strict}) failed: {}",
+            "{path} ({extra:?}) failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         let lines: Vec<_> = String::from_utf8(out.stdout)
@@ -1122,4 +1125,227 @@ fn v4_examples_demos_run_and_verify() {
             .collect();
         assert_num_eq(&lines[expect_idx], expect_val, tol);
     }
+
+    // Verify mlp.math backprop training converges across default, --fp16-tc, and --strict-fp32
+    for flag in [None, Some("--fp16-tc"), Some("--strict-fp32")] {
+        let mut cmd = Command::new(suhak_bin());
+        cmd.arg("run").arg("examples/mlp.math");
+        if let Some(f) = flag {
+            cmd.arg(f);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "mlp failed with {flag:?}");
+        let lines: Vec<_> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| s.trim().to_string())
+            .collect();
+        let init_loss: f64 = lines[3].parse().unwrap();
+        let final_loss: f64 = lines[4].parse().unwrap();
+        let init_acc: f64 = lines[6].parse().unwrap();
+        let final_acc: f64 = lines[7].parse().unwrap();
+        assert!(
+            final_loss < init_loss * 0.25 && final_loss < 0.25,
+            "{flag:?}: {init_loss} -> {final_loss}"
+        );
+        assert!(
+            final_acc > init_acc && final_acc >= 0.90,
+            "{flag:?}: {init_acc} -> {final_acc}"
+        );
+        assert_num_eq(&lines[9], 0.0, 1e-6);
+    }
+
+    // Ensure no stray .exe files exist in workspace root or examples/
+    for dir in [".", "examples"] {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            assert!(
+                !entry.file_name().to_string_lossy().ends_with(".exe"),
+                "stray exe found in {dir}: {:?}",
+                entry.path()
+            );
+        }
+    }
+}
+
+#[test]
+fn v5_check_multi_errors_and_fp16_flag_validation() {
+    let dir = TempDir::new("v5_check");
+    let ok_path = dir.write(
+        "ok.math",
+        "let a = rand32(4, 1)\nlet t = transpose(a, 2, 2)\nprint(argmax(t))\n",
+    );
+    let ok = Command::new(suhak_bin())
+        .args(["check", ok_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    assert!(!ok_path.with_extension("exe").exists());
+
+    // Syntax multi-error recovery
+    let syn_bad = dir.write("syn_bad.math", "let a = 1 +\nlet b = @\nlet c = )\n");
+    let sb = Command::new(suhak_bin())
+        .args(["check", syn_bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!sb.status.success());
+    let sb_err = String::from_utf8_lossy(&sb.stderr);
+    assert!(sb_err.lines().count() >= 3, "expected >=3 syntax errors:\n{sb_err}");
+
+    // Semantic multi-error recovery with poison cascade suppression
+    let sem_bad = dir.write(
+        "sem_bad.math",
+        "let x = \"a\" + 1\nlet y = x + 1\nprint(y)\nlet z = missing + 2\nbreak\n",
+    );
+    let smb = Command::new(suhak_bin())
+        .args(["check", sem_bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!smb.status.success());
+    let smb_err = String::from_utf8_lossy(&smb.stderr);
+    assert_eq!(smb_err.lines().count(), 3, "expected 3 non-cascading errors:\n{smb_err}");
+
+    // --fp16-tc + --strict-fp32 rejected together
+    let conflict = Command::new(suhak_bin())
+        .args(["build", ok_path.to_str().unwrap(), "--fp16-tc", "--strict-fp32"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+}
+
+#[test]
+fn v5_prng_determinism_and_statistics() {
+    let lines = run_ok_lines(
+        "v5_prng",
+        r#"
+let s0 = rand()
+let s1 = rand()
+let g0 = randn()
+print(s0 >= 0.0 && s0 < 1.0)
+print(s0 != s1)
+print(g0 == g0)
+
+// Same explicit seed across small (CPU ST), medium (CPU MT), and large (GPU)
+let a = rand(17, 777)
+let b = rand(17, 777)
+let c = rand(20000, 777)
+let d = rand(100000, 777)
+print(a[0] == b[0] && a[16] == b[16])
+print(a[0] == c[0] && a[16] == c[16])
+print(a[0] == d[0] && a[16] == d[16])
+
+// Same for rand32 + randn32
+let u1 = rand32(17, 999)
+let u2 = rand32(100000, 999)
+print(u1[0] == u2[0] && u1[16] == u2[16])
+
+// Unseeded consecutive calls differ
+let r1 = rand32(16)
+let r2 = rand32(16)
+print(r1[0] != r2[0])
+
+// Statistical sanity on 100k samples
+let u = rand(100000, 55)
+let u_mean = sum(u) / 100000.0
+let z = randn(100000, 66)
+let z_mean = sum(z) / 100000.0
+let z_var = dot(z, z) / 100000.0 - z_mean * z_mean
+print(u_mean)
+print(z_mean)
+print(z_var)
+"#,
+    );
+    for i in 0..8 {
+        assert_num_eq(&lines[i], 1.0, 1e-9);
+    }
+    assert_num_eq(&lines[8], 0.5, 0.01);
+    assert_num_eq(&lines[9], 0.0, 0.02);
+    assert_num_eq(&lines[10], 1.0, 0.03);
+}
+
+#[test]
+fn v5_linalg_transpose_argmax_matmul_into_and_fp16_tc() {
+    let dir = TempDir::new("v5_linalg");
+    let src = r#"
+// Transpose FP64 & FP32
+let a = vec(6)
+for i in 0..6 { a[i] = i + 1.0 }
+let at = transpose(a, 2, 3)
+print(at[0]); print(at[1]); print(at[2]); print(at[3]); print(at[4]); print(at[5])
+
+// Large GPU FP32 transpose
+let big = vec32(515 * 257)
+for r in 0..515 {
+    for c in 0..257 {
+        big[r * 257 + c] = r * 1000.0 + c
+    }
+}
+let big_t = transpose(big, 515, 257)
+print(big_t[12 * 515 + 34])
+
+// Argmax with negative values & lowest-index tie-breaking (small + GPU)
+let v = vec(5)
+v[0] = -9.0; v[1] = 7.0; v[2] = 7.0; v[3] = -1.0; v[4] = 5.0
+print(argmax(v))
+
+let g32 = vec32(100000, -5.0)
+g32[54321] = 42.0
+g32[88888] = 42.0
+print(argmax(g32))
+
+// matmul_into (beta=0 and beta!=0) on non-16 dims
+let ma = vec32(257 * 65, 0.5)
+let mb = vec32(65 * 259, 0.25)
+let mc = vec32(257 * 259, 10.0)
+matmul_into(mc, ma, mb, 257, 65, 259, 2.0)
+print(mc[0])
+print(mc[257 * 259 - 1])
+"#;
+    let p = dir.write("linalg.math", src);
+    let exe_fp16 = dir.0.join("linalg_fp16.exe");
+    let build = Command::new(suhak_bin())
+        .args([
+            "build",
+            p.to_str().unwrap(),
+            "-o",
+            exe_fp16.to_str().unwrap(),
+            "--fp16-tc",
+            "--dump-ptx",
+            "--trace-tier",
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success());
+    let ptx_err = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        ptx_err.contains("wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32"),
+        "expected FP16 m16n16k16 WMMA PTX:\n{ptx_err}"
+    );
+    let run_out = Command::new(&exe_fp16).output().unwrap();
+    assert!(run_out.status.success());
+    let trace_err = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        trace_err.contains("GPU-PTX-WMMA-FP16") || trace_err.contains("CPU-"),
+        "expected FP16 WMMA trace tag:\n{trace_err}"
+    );
+    let lines: Vec<_> = String::from_utf8(run_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_num_eq(&lines[0], 1.0, 1e-9);
+    assert_num_eq(&lines[1], 4.0, 1e-9);
+    assert_num_eq(&lines[2], 2.0, 1e-9);
+    assert_num_eq(&lines[3], 5.0, 1e-9);
+    assert_num_eq(&lines[4], 3.0, 1e-9);
+    assert_num_eq(&lines[5], 6.0, 1e-9);
+    assert_num_eq(&lines[6], 34012.0, 1e-3);
+    assert_num_eq(&lines[7], 1.0, 1e-9);
+    assert_num_eq(&lines[8], 54321.0, 1e-9);
+    assert_num_eq(&lines[9], 28.125, 0.05);
+    assert_num_eq(&lines[10], 28.125, 0.05);
+
+    // Runtime abort checks: argmax(empty), transpose dim mismatch, matmul_into aliasing
+    assert!(!compile_and_run("empty_am", "let v = vec(0)\nprint(argmax(v))\n").status.success());
+    assert!(!compile_and_run("bad_tr", "let v = vec(6)\nlet t = transpose(v, 2, 4)\n").status.success());
+    assert!(!compile_and_run("alias_mmi", "let a = vec32(16, 1.0)\nmatmul_into(a, a, a, 4)\n").status.success());
 }

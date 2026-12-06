@@ -103,6 +103,15 @@ impl Asm {
         self.intern_f32_bits(v.to_bits())
     }
 
+    pub(super) fn intern_bytes_32(&mut self, bytes: &[u8]) -> u32 {
+        while self.rdata.len() & 31 != 0 {
+            self.rdata.push(0);
+        }
+        let off = self.rdata.len() as u32;
+        self.rdata.extend_from_slice(bytes);
+        off
+    }
+
     pub(super) fn intern_str(&mut self, s: &str) -> u32 {
         if let Some(&off) = self.strings.get(s) {
             return off;
@@ -451,6 +460,17 @@ impl Asm {
         self.text.push(0x31);
         self.text.push(0xC0 | ((r & 7) << 3) | (r & 7));
     }
+    pub(super) fn xor_rr(&mut self, dst: u8, src: u8) {
+        self.emit_rex(true, src, 0, dst);
+        self.text.push(0x31);
+        self.text.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+    }
+    pub(super) fn lock_xadd_mr(&mut self, base: u8, disp: i32, src: u8) {
+        self.text.push(0xF0);
+        self.emit_rex(true, src, 0, base);
+        self.text.extend_from_slice(&[0x0F, 0xC1]);
+        self.emit_modrm_mem(src, MemBase::Reg(base), disp);
+    }
     pub(super) fn inc_r(&mut self, r: u8) {
         self.emit_rex(true, 0, 0, r);
         self.text.push(0xFF);
@@ -576,6 +596,26 @@ impl Asm {
     pub(super) fn vpor(&mut self, dst: u8, a: u8, b: u8, l: bool) {
         self.vex_rr(1, false, l, 1, 0xEB, dst, a, b);
     }
+    pub(super) fn vpxor(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 1, 0xEF, dst, a, b);
+    }
+    pub(super) fn vpaddq(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex_rr(1, false, true, 1, 0xD4, dst, a, b);
+    }
+    pub(super) fn vpmuludq(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex_rr(1, false, true, 1, 0xF4, dst, a, b);
+    }
+    pub(super) fn vpermps(&mut self, dst: u8, idx: u8, src: u8) {
+        self.vex_rr(2, false, true, 1, 0x16, dst, idx, src);
+    }
+    pub(super) fn vinsertf128(&mut self, dst: u8, a: u8, b: u8, imm: u8) {
+        self.vex_rr(3, false, true, 1, 0x18, dst, a, b);
+        self.text.push(imm);
+    }
+    pub(super) fn vperm2f128(&mut self, dst: u8, a: u8, b: u8, imm: u8) {
+        self.vex_rr(3, false, true, 1, 0x06, dst, a, b);
+        self.text.push(imm);
+    }
     pub(super) fn vpsllq(&mut self, dst: u8, src: u8, imm: u8, l: bool) {
         self.vex_rr(1, false, l, 1, 0x73, 6, dst, src);
         self.text.push(imm);
@@ -620,6 +660,9 @@ impl Asm {
     }
     pub(super) fn vmovupd_store(&mut self, mem: MemBase, disp: i32, src: u8) {
         self.vex_rm(1, false, true, 1, 0x11, src, 0, mem, disp);
+    }
+    pub(super) fn vmovupd_rip(&mut self, dst: u8, tgt: Target) {
+        self.vex_rip(1, false, true, 1, 0x10, dst, 0, tgt);
     }
     pub(super) fn vbroadcastsd_m(&mut self, dst: u8, base: u8, disp: i32) {
         self.vex_rm(2, false, true, 1, 0x19, dst, 0, MemBase::Reg(base), disp);
@@ -690,8 +733,24 @@ impl Asm {
         self.vex_rr(3, false, true, 1, 0x19, src_ymm, 0, dst_xmm);
         self.text.push(imm);
     }
+    pub(super) fn vunpcklpd(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 1, 0x14, dst, a, b);
+    }
+    pub(super) fn vunpckhpd_l(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 1, 0x15, dst, a, b);
+    }
     pub(super) fn vunpckhpd(&mut self, dst: u8, a: u8, b: u8) {
-        self.vex_rr(1, false, false, 1, 0x15, dst, a, b);
+        self.vunpckhpd_l(dst, a, b, false);
+    }
+    pub(super) fn vunpcklps(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 0, 0x14, dst, a, b);
+    }
+    pub(super) fn vunpckhps(&mut self, dst: u8, a: u8, b: u8, l: bool) {
+        self.vex_rr(1, false, l, 0, 0x15, dst, a, b);
+    }
+    pub(super) fn vshufps(&mut self, dst: u8, a: u8, b: u8, imm: u8, l: bool) {
+        self.vex_rr(1, false, l, 0, 0xC6, dst, a, b);
+        self.text.push(imm);
     }
 
     pub(super) fn hsum_ymm0_to_3(&mut self) {
@@ -740,6 +799,9 @@ impl Asm {
     }
     pub(super) fn vmovd_r_x(&mut self, dst_gpr: u8, src_xmm: u8) {
         self.vex_rr(1, false, false, 1, 0x7E, src_xmm, 0, dst_gpr);
+    }
+    pub(super) fn vucomiss(&mut self, a: u8, b: u8) {
+        self.vex_rr(1, false, false, 0, 0x2E, a, 0, b);
     }
     pub(super) fn vmovd_x_r(&mut self, dst_xmm: u8, src_gpr: u8) {
         self.vex_rr(1, false, false, 1, 0x6E, dst_xmm, 0, src_gpr);

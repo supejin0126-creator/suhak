@@ -1,98 +1,169 @@
-// Batched 3-layer MLP inference: matmul32 (WMMA default or --strict-fp32) + bias + tanh + softmax
-
-fn fill_weights(v, rows, cols, scale) {
-    for i in 0..rows {
-        let base = i * cols
-        for j in 0..cols {
-            let idx = (i * 7 + j * 13) % 19 - 9
-            v[base + j] = idx * scale
-        }
-    }
-}
-
-fn add_bias_tanh(h, bias, batch, dim) {
-    for r in 0..batch {
-        let row = r * dim
-        for c in 0..dim {
-            let z = h[row + c] + bias[c]
-            h[row + c] = tanh(z)
-        }
-    }
-}
+// 2-Layer MLP: Multi-Epoch Backprop Training + Forward Inference
+// Uses randn32, matmul_into, matmul32, transpose, argmax, tanh, exp, scope RC auto-free
 
 let b = 256
-let d0 = 128
-let d1 = 256
-let d2 = 128
-let nc = 16
+let d = 32
+let h = 64
+let nc = 4
+let epochs = 40
+let lr = 0.6
 
-let x = vec32(b * d0)
-let w1 = vec32(d0 * d1)
-let b1 = vec32(d1, 0.05)
-let w2 = vec32(d1 * d2)
-let b2 = vec32(d2, -0.03)
-let w3 = vec32(d2 * nc)
-let b3 = vec32(nc, 0.01)
+// Generate 4-class dataset: class cls has signal in features [cls*4 .. cls*4+4] + noise
+let x = randn32(b * d, 42)
+for i in 0..(b * d) {
+    x[i] = x[i] * 0.15
+}
+let y = vec32(b * nc, 0.0)
+for r in 0..b {
+    let cls = r % nc
+    let xbase = r * d + cls * 4
+    for k in 0..4 {
+        x[xbase + k] = x[xbase + k] + 1.2
+    }
+    y[r * nc + cls] = 1.0
+}
 
-fill_weights(x, b, d0, 0.02)
-fill_weights(w1, d0, d1, 0.01)
-fill_weights(w2, d1, d2, 0.01)
-fill_weights(w3, d2, nc, 0.02)
+// Xavier-like weight initialization
+let w1 = randn32(d * h, 101)
+let scale1 = sqrt(1.0 / d)
+for i in 0..(d * h) { w1[i] = w1[i] * scale1 }
+let b1 = vec32(h, 0.0)
 
-// Warmup pass
-let warm = matmul32(x, w1, b, d0, d1)
-let warm0 = warm[0]
+let w2 = randn32(h * nc, 202)
+let scale2 = sqrt(1.0 / h)
+for i in 0..(h * nc) { w2[i] = w2[i] * scale2 }
+let b2 = vec32(nc, 0.0)
+
+let xt = transpose(x, b, d)
+
+// Reusable in-place scratch buffers
+let h1 = vec32(b * h)
+let z2 = vec32(b * nc)
+let probs = vec32(b * nc)
+let dz2 = vec32(b * nc)
+let dw2 = vec32(h * nc)
+let dh1 = vec32(b * h)
+let dz1 = vec32(b * h)
+let dw1 = vec32(d * h)
+let db1 = vec32(h)
+let db2 = vec32(nc)
+
+let init_loss = 0.0
+let init_acc = 0.0
+let final_loss = 0.0
+let final_acc = 0.0
+let inv_b = 1.0 / b
 
 let t0 = clock()
-let h1 = matmul32(x, w1, b, d0, d1)
-add_bias_tanh(h1, b1, b, d1)
-
-let h2 = matmul32(h1, w2, b, d1, d2)
-add_bias_tanh(h2, b2, b, d2)
-
-let logits = matmul32(h2, w3, b, d2, nc)
-
-// Numerically stable softmax over each row -> verify probability sum == B
-let probs = vec32(b * nc)
-for r in 0..b {
-    let row = r * nc
-    let mx = logits[row] + b3[0]
-    for c in 1..nc {
-        let v = logits[row + c] + b3[c]
-        if v > mx {
-            mx = v
+for ep in 0..epochs {
+    // Forward: H1 = tanh(X * W1 + b1)
+    matmul_into(h1, x, w1, b, d, h, 0.0)
+    for r in 0..b {
+        let row = r * h
+        for c in 0..h {
+            h1[row + c] = tanh(h1[row + c] + b1[c])
         }
     }
-    let denom = 0.0
-    for c in 0..nc {
-        let p = exp((logits[row + c] + b3[c]) - mx)
-        probs[row + c] = p
-        denom = denom + p
+
+    // Forward: Z2 = H1 * W2 + b2
+    matmul_into(z2, h1, w2, b, h, nc, 0.0)
+
+    // Softmax, cross-entropy loss, accuracy, and dZ2 = (probs - Y) / B
+    let loss_sum = 0.0
+    let correct = 0.0
+    for r in 0..b {
+        let row = r * nc
+        let mx = z2[row] + b2[0]
+        let pred = 0
+        for c in 1..nc {
+            let v = z2[row + c] + b2[c]
+            if v > mx {
+                mx = v
+                pred = c
+            }
+        }
+        let denom = 0.0
+        for c in 0..nc {
+            let p = exp((z2[row + c] + b2[c]) - mx)
+            probs[row + c] = p
+            denom = denom + p
+        }
+        let inv_d = 1.0 / denom
+        let true_cls = r % nc
+        if pred == true_cls {
+            correct = correct + 1.0
+        }
+        for c in 0..nc {
+            let p = probs[row + c] * inv_d
+            probs[row + c] = p
+            dz2[row + c] = (p - y[row + c]) * inv_b
+            if c == true_cls {
+                loss_sum = loss_sum - log(max(p, 1e-7))
+            }
+        }
     }
-    let inv = 1.0 / denom
-    for c in 0..nc {
-        probs[row + c] = probs[row + c] * inv
+
+    let loss = loss_sum * inv_b
+    let acc = correct * inv_b
+    if ep == 0 {
+        init_loss = loss
+        init_acc = acc
     }
+    final_loss = loss
+    final_acc = acc
+
+    // Backward: dW2 = H1^T * dZ2, dH1 = dZ2 * W2^T
+    let h1_t = transpose(h1, b, h)
+    matmul_into(dw2, h1_t, dz2, h, b, nc, 0.0)
+    let w2_t = transpose(w2, h, nc)
+    matmul_into(dh1, dz2, w2_t, b, nc, h, 0.0)
+
+    // dZ1 = dH1 * (1 - H1^2)
+    for i in 0..(b * h) {
+        dz1[i] = dh1[i] * (1.0 - h1[i] * h1[i])
+    }
+    matmul_into(dw1, xt, dz1, d, b, h, 0.0)
+
+    // Bias gradients
+    for c in 0..nc { db2[c] = 0.0 }
+    for r in 0..b {
+        let row = r * nc
+        for c in 0..nc { db2[c] = db2[c] + dz2[row + c] }
+    }
+    for c in 0..h { db1[c] = 0.0 }
+    for r in 0..b {
+        let row = r * h
+        for c in 0..h { db1[c] = db1[c] + dz1[row + c] }
+    }
+
+    // SGD update
+    for i in 0..(d * h) { w1[i] = w1[i] - lr * dw1[i] }
+    for i in 0..(h * nc) { w2[i] = w2[i] - lr * dw2[i] }
+    for c in 0..h { b1[c] = b1[c] - lr * db1[c] }
+    for c in 0..nc { b2[c] = b2[c] - lr * db2[c] }
 }
 let t1 = clock()
 
-// Find top-1 class for sample 0
-let best_c = 0
-let best_p = probs[0]
-for c in 1..nc {
-    if probs[c] > best_p {
-        best_p = probs[c]
-        best_c = c
-    }
+// Inference check on sample 0 via matmul32 + argmax
+let inf_h1 = matmul32(x, w1, b, d, h)
+for r in 0..b {
+    let row = r * h
+    for c in 0..h { inf_h1[row + c] = tanh(inf_h1[row + c] + b1[c]) }
 }
+let inf_z2 = matmul32(inf_h1, w2, b, h, nc)
+let s0_logits = vec32(nc)
+for c in 0..nc { s0_logits[c] = inf_z2[c] + b2[c] }
+let s0_pred = argmax(s0_logits)
 
-print("mlp batch / classes:")
-print(b)
-print(nc)
-print("sample 0 top class / prob:")
-print(best_c)
-print(best_p)
-print("total prob sum (expect 256):")
-print(sum(probs) + 0.0 * warm0)
-print("elapsed_ms:")
+print("mlp train epochs:")
+print(epochs)
+print("init_loss / final_loss:")
+print(init_loss)
+print(final_loss)
+print("init_acc / final_acc:")
+print(init_acc)
+print(final_acc)
+print("sample 0 argmax pred (expect 0):")
+print(s0_pred)
+print("train_ms:")
 print((t1 - t0) * 1000.0)

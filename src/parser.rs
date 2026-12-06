@@ -2,11 +2,12 @@ use crate::ast::{BinOp, Expr, ExprKind, FnDef, Program, Span, Stmt, UnOp};
 use crate::lexer::{self, Token, TokenKind};
 
 pub fn parse(src: &str) -> Result<Program, String> {
-    let tokens = lexer::tokenize(src)?;
+    let (tokens, lex_errs) = lexer::tokenize_recover(src);
     let mut parser = Parser {
         tokens,
         pos: 0,
         prev_line: 1,
+        errors: lex_errs,
     };
     let mut fns = Vec::new();
     let mut stmts = Vec::new();
@@ -17,19 +18,44 @@ pub fn parse(src: &str) -> Result<Program, String> {
         if matches!(parser.peek_kind(), TokenKind::Eof) {
             break;
         }
+        let start_pos = parser.pos;
+        let start_line = parser.peek().span.line;
         if matches!(parser.peek_kind(), TokenKind::Fn) {
-            fns.push(parser.parse_fn()?);
+            match parser.parse_fn() {
+                Ok(f) => fns.push(f),
+                Err(e) => {
+                    parser.push_err(e);
+                    parser.sync_fn(start_pos, start_line);
+                }
+            }
         } else {
-            stmts.push(parser.parse_stmt()?);
+            match parser.parse_stmt() {
+                Ok(s) => stmts.push(s),
+                Err(e) => {
+                    parser.push_err(e);
+                    parser.sync_stmt(start_pos, start_line, false);
+                }
+            }
         }
     }
-    Ok(Program { fns, stmts })
+    if parser.errors.is_empty() {
+        Ok(Program { fns, stmts })
+    } else {
+        parser.errors.sort_by_key(|e| {
+            let mut it = e.split(':');
+            let l = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            let c = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            (l, c)
+        });
+        Err(parser.errors.join("\n"))
+    }
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     prev_line: u32,
+    errors: Vec<String>,
 }
 
 impl Parser {
@@ -50,6 +76,87 @@ impl Parser {
         tok
     }
 
+    fn push_err(&mut self, msg: String) {
+        if !msg.is_empty() {
+            self.errors.push(msg);
+        }
+    }
+
+    fn is_stmt_start(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Fn
+                | TokenKind::Let
+                | TokenKind::For
+                | TokenKind::While
+                | TokenKind::If
+                | TokenKind::Return
+                | TokenKind::Break
+                | TokenKind::Continue
+        )
+    }
+
+    fn sync_stmt(&mut self, start_pos: usize, start_line: u32, stop_at_rbrace: bool) {
+        if self.pos == start_pos
+            && !matches!(self.peek_kind(), TokenKind::Eof)
+            && !(stop_at_rbrace && matches!(self.peek_kind(), TokenKind::RBrace))
+        {
+            self.bump();
+        }
+        while !matches!(self.peek_kind(), TokenKind::Eof) {
+            if stop_at_rbrace && matches!(self.peek_kind(), TokenKind::RBrace) {
+                break;
+            }
+            if matches!(self.peek_kind(), TokenKind::LBrace) {
+                self.skip_balanced_braces();
+                break;
+            }
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+                break;
+            }
+            let cur_line = self.peek().span.line;
+            if Self::is_stmt_start(self.peek_kind())
+                || (self.pos > start_pos && cur_line > start_line.max(self.prev_line))
+            {
+                break;
+            }
+            self.bump();
+        }
+    }
+
+    fn skip_balanced_braces(&mut self) {
+        let mut depth = 0usize;
+        while !matches!(self.peek_kind(), TokenKind::Eof) {
+            match self.bump().kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn sync_fn(&mut self, start_pos: usize, start_line: u32) {
+        if self.pos == start_pos && !matches!(self.peek_kind(), TokenKind::Eof) {
+            self.bump();
+        }
+        while !matches!(self.peek_kind(), TokenKind::Eof) {
+            if matches!(self.peek_kind(), TokenKind::LBrace) {
+                self.skip_balanced_braces();
+                return;
+            }
+            if Self::is_stmt_start(self.peek_kind()) || self.peek().span.line > start_line {
+                break;
+            }
+            self.bump();
+        }
+    }
+
     fn err(&self, span: Span, msg: &str) -> String {
         format!("{}:{}: {}", span.line, span.col, msg)
     }
@@ -57,6 +164,9 @@ impl Parser {
     fn expect(&mut self, expected: TokenKind, label: &str) -> Result<Token, String> {
         if *self.peek_kind() == expected {
             Ok(self.bump())
+        } else if *self.peek_kind() == TokenKind::Error {
+            self.bump();
+            Err(String::new())
         } else {
             let tok = self.peek();
             Err(self.err(tok.span, &format!("expected {label}")))
@@ -68,6 +178,9 @@ impl Parser {
         if let TokenKind::Ident(name) = tok.kind {
             self.bump();
             Ok((name, tok.span))
+        } else if tok.kind == TokenKind::Error {
+            self.bump();
+            Err(String::new())
         } else {
             Err(self.err(tok.span, &format!("expected {label}")))
         }
@@ -81,6 +194,10 @@ impl Parser {
             }
             TokenKind::Eof | TokenKind::RBrace => Ok(()),
             _ if self.peek().span.line > self.prev_line => Ok(()),
+            TokenKind::Error => {
+                self.bump();
+                Err(String::new())
+            }
             _ => {
                 let tok = self.peek();
                 Err(self.err(tok.span, "expected newline or ';' after statement"))
@@ -127,6 +244,10 @@ impl Parser {
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Error => {
+                self.bump();
+                Err(String::new())
+            }
             TokenKind::Fn => Err(self.err(tok.span, "functions can only be defined at top level")),
             TokenKind::Return => {
                 self.bump();
@@ -253,7 +374,15 @@ impl Parser {
             if matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
                 break;
             }
-            stmts.push(self.parse_stmt()?);
+            let start_pos = self.pos;
+            let start_line = self.peek().span.line;
+            match self.parse_stmt() {
+                Ok(s) => stmts.push(s),
+                Err(e) => {
+                    self.push_err(e);
+                    self.sync_stmt(start_pos, start_line, true);
+                }
+            }
         }
         self.expect(TokenKind::RBrace, "'}'")?;
         Ok(stmts)
@@ -375,6 +504,10 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Error => {
+                self.bump();
+                Err(String::new())
+            }
             TokenKind::Num(v) => {
                 self.bump();
                 Ok(Expr {
@@ -440,9 +573,16 @@ mod tests {
     }
 
     #[test]
-    fn error_reports_line_col() {
+    fn error_reports_line_col_and_recovers_multiple() {
         let err = parse("let x = 1 let y = 2").unwrap_err();
         assert!(err.starts_with("1:11:"), "got {err}");
+
+        let multi = parse("let a = 1 +\nlet b = @\nlet c = )\nprint(1)").unwrap_err();
+        let lines: Vec<_> = multi.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 recovered errors, got:\n{multi}");
+        assert!(lines[0].starts_with("2:1:"));
+        assert!(lines[1].starts_with("2:9:"));
+        assert!(lines[2].starts_with("3:9:"));
     }
 
     #[test]
@@ -457,7 +597,6 @@ mod tests {
 
     #[test]
     fn v4_precedence_and_loop_ctrl() {
-        // unary (!, -) > % > + > == > && > ||
         let p = parse("let x = !a % 2 + 1 == 0 && b || c\nwhile x { if b { break } else { continue } }\n").unwrap();
         let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
         let ExprKind::Binary { op: BinOp::Or, lhs, .. } = &value.kind else { panic!() };

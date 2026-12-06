@@ -1,4 +1,4 @@
-// Dense matrix multiplication: FP64 `matmul` (512x512) + FP32 Tensor Core `matmul32` (1024x1024)
+// Dense matrix multiplication: FP64 `matmul`, FP32 `matmul32` (TF32/FP16 WMMA/--strict-fp32), `matmul_into`, `transpose`
 
 // 1. FP64 512x512
 let n64 = 512
@@ -23,7 +23,7 @@ let c64 = matmul(a64, b64, n64)
 let sum64 = sum(c64)
 let t1 = clock()
 
-// 2. FP32 1024x1024 (RTX 4060 Tensor Core WMMA)
+// 2. FP32 1024x1024 (RTX 4060 Tensor Core WMMA / --fp16-tc / --strict-fp32)
 let n32 = 1024
 let a32 = vec32(n32 * n32, 0.5)
 let b32 = vec32(n32 * n32, 0.25)
@@ -35,7 +35,14 @@ let c32 = matmul32(a32, b32, n32)
 let sum32 = sum(c32)
 let t3 = clock()
 
-// 3. Rectangular checks (FP64 and FP32): (2 x 3) * (3 x 4)
+// 3. In-place matmul_into with beta=1.0 and transpose check
+let c_acc = vec32(n32 * n32, 10.0)
+matmul_into(c_acc, a32, b32, n32, n32, n32, 1.0)
+
+let ta = vec32(6)
+for i in 0..6 { ta[i] = i + 1.0 }
+let tb = transpose(ta, 2, 3)
+
 let ra64 = vec(6, 1.0)
 let rb64 = vec(12, 2.0)
 let rc64 = matmul(ra64, rb64, 2, 3, 4)
@@ -59,6 +66,8 @@ print(sum32 + 0.0 * w32_0)
 print(dt32 * 1000.0)
 print((2.0 * n32 * n32 * n32) / (dt32 * 1e12))
 
-print("rect sums (expect 48, 48):")
+print("matmul_into beta=1 c_acc[0] / transpose[1] / rect sums:")
+print(c_acc[0])
+print(tb[1])
 print(sum(rc64))
 print(sum(rc32))

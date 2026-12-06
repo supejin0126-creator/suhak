@@ -119,6 +119,17 @@ fn stmts_touch_non_math(stmts: &[TypedStmt]) -> bool {
         TypedStmt::Return(Some(e)) => expr_touches_non_math(e),
         TypedStmt::Return(None) => false,
         TypedStmt::VoidCall { args, .. } => args.iter().any(expr_touches_non_math),
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => [c, a, b, m, k, n, beta]
+            .into_iter()
+            .any(expr_touches_non_math),
         TypedStmt::Break | TypedStmt::Continue | TypedStmt::VecLoop(_) => false,
     })
 }
@@ -177,6 +188,17 @@ fn stmts_call_any(stmts: &[TypedStmt], flags: &[bool]) -> bool {
         TypedStmt::VoidCall { func, args } => {
             flags[func.0 as usize] || args.iter().any(|a| expr_calls_any(a, flags))
         }
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => [c, a, b, m, k, n, beta]
+            .into_iter()
+            .any(|e| expr_calls_any(e, flags)),
     })
 }
 
@@ -236,6 +258,19 @@ fn collect_callees_stmts(stmts: &[TypedStmt], out: &mut Vec<usize>) {
                 out.push(func.0 as usize);
                 for a in args {
                     collect_callees_expr(a, out);
+                }
+            }
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => {
+                for e in [c, a, b, m, k, n, beta] {
+                    collect_callees_expr(e, out);
                 }
             }
             TypedStmt::Return(None)
@@ -320,6 +355,7 @@ fn has_return_in_loop(stmts: &[TypedStmt], in_loop: bool) -> bool {
         | TypedStmt::Break
         | TypedStmt::Continue
         | TypedStmt::VoidCall { .. }
+        | TypedStmt::MatmulInto { .. }
         | TypedStmt::Print(_)
         | TypedStmt::Expr(_)
         | TypedStmt::VecLoop(_) => false,
@@ -335,6 +371,20 @@ fn stmt_node_count(s: &TypedStmt) -> usize {
         | TypedStmt::Return(Some(value)) => expr_node_count(value),
         TypedStmt::IndexAssign { index, value, .. } => {
             1 + expr_node_count(index) + expr_node_count(value)
+        }
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => {
+            1 + [c, a, b, m, k, n, beta]
+                .into_iter()
+                .map(expr_node_count)
+                .sum::<usize>()
         }
         TypedStmt::For { body, .. } | TypedStmt::While { body, .. } => {
             1 + body.iter().map(stmt_node_count).sum::<usize>()
@@ -383,6 +433,7 @@ fn stmts_has_return(stmts: &[TypedStmt]) -> bool {
         | TypedStmt::Assign { .. }
         | TypedStmt::IndexAssign { .. }
         | TypedStmt::VoidCall { .. }
+        | TypedStmt::MatmulInto { .. }
         | TypedStmt::Print(_)
         | TypedStmt::Expr(_)
         | TypedStmt::VecLoop(_) => false,
@@ -628,6 +679,23 @@ fn remap_stmts(stmts: Vec<TypedStmt>, vmap: &HashMap<VarId, TypedExpr>) -> Vec<T
             },
             TypedStmt::Print(e) => TypedStmt::Print(remap_expr(e, vmap)),
             TypedStmt::Expr(e) => TypedStmt::Expr(remap_expr(e, vmap)),
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => TypedStmt::MatmulInto {
+                c: remap_expr(c, vmap),
+                a: remap_expr(a, vmap),
+                b: remap_expr(b, vmap),
+                m: remap_expr(m, vmap),
+                k: remap_expr(k, vmap),
+                n: remap_expr(n, vmap),
+                beta: remap_expr(beta, vmap),
+            },
             TypedStmt::VecLoop(mut plan) => {
                 plan.start = remap_expr(plan.start, vmap);
                 plan.end = remap_expr(plan.end, vmap);
@@ -933,6 +1001,32 @@ fn inline_stmts(
                 let e = inline_expr(e, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::Expr(e));
             }
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => {
+                let c = inline_expr(c, &mut out, vars, fns, inlineable, depth, true);
+                let a = inline_expr(a, &mut out, vars, fns, inlineable, depth, true);
+                let b = inline_expr(b, &mut out, vars, fns, inlineable, depth, true);
+                let m = inline_expr(m, &mut out, vars, fns, inlineable, depth, true);
+                let k = inline_expr(k, &mut out, vars, fns, inlineable, depth, true);
+                let n = inline_expr(n, &mut out, vars, fns, inlineable, depth, true);
+                let beta = inline_expr(beta, &mut out, vars, fns, inlineable, depth, true);
+                out.push(TypedStmt::MatmulInto {
+                    c,
+                    a,
+                    b,
+                    m,
+                    k,
+                    n,
+                    beta,
+                });
+            }
             TypedStmt::VecLoop(p) => out.push(TypedStmt::VecLoop(p)),
             TypedStmt::Break => out.push(TypedStmt::Break),
             TypedStmt::Continue => out.push(TypedStmt::Continue),
@@ -1006,6 +1100,18 @@ fn count_var_in_stmts(stmts: &[TypedStmt], target: VarId) -> usize {
             TypedStmt::VoidCall { args, .. } => {
                 args.iter().map(|a| count_var_in_expr(a, target)).sum()
             }
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => [c, a, b, m, k, n, beta]
+                .into_iter()
+                .map(|e| count_var_in_expr(e, target))
+                .sum(),
             TypedStmt::VecLoop(plan) => {
                 let mut c = count_var_in_expr(&plan.start, target)
                     + count_var_in_expr(&plan.end, target);
@@ -1526,6 +1632,23 @@ fn fold_stmts(stmts: Vec<TypedStmt>) -> Vec<TypedStmt> {
             }),
             TypedStmt::Print(e) => out.push(TypedStmt::Print(fold_expr(e))),
             TypedStmt::Expr(e) => out.push(TypedStmt::Expr(fold_expr(e))),
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => out.push(TypedStmt::MatmulInto {
+                c: fold_expr(c),
+                a: fold_expr(a),
+                b: fold_expr(b),
+                m: fold_expr(m),
+                k: fold_expr(k),
+                n: fold_expr(n),
+                beta: fold_expr(beta),
+            }),
             TypedStmt::VecLoop(p) => out.push(TypedStmt::VecLoop(p)),
             TypedStmt::Break => out.push(TypedStmt::Break),
             TypedStmt::Continue => out.push(TypedStmt::Continue),
@@ -1658,6 +1781,26 @@ fn contract_stmt(stmt: TypedStmt) -> TypedStmt {
         },
         TypedStmt::Print(e) => TypedStmt::Print(mul2_to_add_expr(contract_expr(e))),
         TypedStmt::Expr(e) => TypedStmt::Expr(mul2_to_add_expr(contract_expr(e))),
+        TypedStmt::MatmulInto {
+            c,
+            a,
+            b,
+            m,
+            k,
+            n,
+            beta,
+        } => {
+            let opt = |e| mul2_to_add_expr(contract_expr(e));
+            TypedStmt::MatmulInto {
+                c: opt(c),
+                a: opt(a),
+                b: opt(b),
+                m: opt(m),
+                k: opt(k),
+                n: opt(n),
+                beta: opt(beta),
+            }
+        }
         TypedStmt::VecLoop(p) => TypedStmt::VecLoop(opt_plan(p)),
         TypedStmt::Break => TypedStmt::Break,
         TypedStmt::Continue => TypedStmt::Continue,
@@ -2379,6 +2522,13 @@ fn is_valid_scalar(e: &TypedExpr, loop_var: VarId, forbidden_var: Option<VarId>)
             | Builtin::Sum
             | Builtin::Matmul
             | Builtin::Matmul32
+            | Builtin::MatmulInto
+            | Builtin::Transpose
+            | Builtin::Argmax
+            | Builtin::Rand
+            | Builtin::Randn
+            | Builtin::Rand32
+            | Builtin::Randn32
             | Builtin::Clock
             | Builtin::Print => false,
         },
@@ -2411,7 +2561,14 @@ fn expr_eq(a: &TypedExpr, b: &TypedExpr) -> bool {
         (
             TypedExprKind::Builtin { op: op1, args: a1 },
             TypedExprKind::Builtin { op: op2, args: a2 },
-        ) => op1 == op2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_eq(x, y)),
+        ) => {
+            !matches!(
+                op1,
+                Builtin::Rand | Builtin::Randn | Builtin::Rand32 | Builtin::Randn32
+            ) && op1 == op2
+                && a1.len() == a2.len()
+                && a1.iter().zip(a2).all(|(x, y)| expr_eq(x, y))
+        }
         (
             TypedExprKind::Fma {
                 op: op1,
@@ -3895,5 +4052,109 @@ mod tests {
             other => panic!("expected fused ReduceSum, got {other:?}"),
         }
         assert!(matches!(opt.stmts[2], TypedStmt::For { .. }));
+    }
+
+    #[test]
+    fn v5_prng_impure_and_matmul_into_inlining_and_folding() {
+        let rand_call = TypedExpr {
+            kind: TypedExprKind::Builtin {
+                op: Builtin::Rand,
+                args: vec![],
+            },
+            ty: Type::Num,
+        };
+        let helper_fn = TypedFn {
+            params: vec![VarId(0), VarId(1), VarId(2), VarId(3)],
+            vars: vec![
+                var(0, Type::Vec32, false),
+                var(1, Type::Vec32, false),
+                var(2, Type::Vec32, false),
+                var(3, Type::Num, false),
+            ],
+            ret_ty: None,
+            body: vec![TypedStmt::MatmulInto {
+                c: vexpr(0, Type::Vec32),
+                a: vexpr(1, Type::Vec32),
+                b: vexpr(2, Type::Vec32),
+                m: vexpr(3, Type::Num),
+                k: vexpr(3, Type::Num),
+                n: vexpr(3, Type::Num),
+                beta: bin(BinOp::Mul, num_expr(1.0), num_expr(1.0)),
+            }],
+        };
+        let prog_vars = vec![
+            var(0, Type::Num, false),   // r_sub = rand() - rand()
+            var(1, Type::Num, false),   // r_mul0 = rand() * 0
+            var(2, Type::Vec, false),   // a
+            var(3, Type::Num, true),    // i
+            var(4, Type::Vec32, false), // c32
+            var(5, Type::Vec32, false), // a32
+            var(6, Type::Vec32, false), // b32
+        ];
+        let stmts = vec![
+            TypedStmt::Let {
+                var: VarId(0),
+                value: bin(BinOp::Sub, rand_call.clone(), rand_call.clone()),
+            },
+            TypedStmt::Let {
+                var: VarId(1),
+                value: bin(BinOp::Mul, rand_call.clone(), num_expr(0.0)),
+            },
+            TypedStmt::For {
+                var: VarId(3),
+                start: num_expr(0.0),
+                end: num_expr(8.0),
+                body: vec![TypedStmt::IndexAssign {
+                    vec: VarId(2),
+                    index: vexpr(3, Type::Num),
+                    value: rand_call,
+                }],
+            },
+            TypedStmt::VoidCall {
+                func: FnId(0),
+                args: vec![
+                    vexpr(4, Type::Vec32),
+                    vexpr(5, Type::Vec32),
+                    vexpr(6, Type::Vec32),
+                    num_expr(16.0),
+                ],
+            },
+        ];
+        let opt = optimize(TypedProgram {
+            fns: vec![helper_fn],
+            vars: prog_vars,
+            stmts,
+        });
+        assert!(matches!(
+            &opt.stmts[0],
+            TypedStmt::Let {
+                value: TypedExpr {
+                    kind: TypedExprKind::Binary { op: BinOp::Sub, .. },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &opt.stmts[1],
+            TypedStmt::Let {
+                value: TypedExpr {
+                    kind: TypedExprKind::Binary { op: BinOp::Mul, .. },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(&opt.stmts[2], TypedStmt::For { .. }));
+        match &opt.stmts[3] {
+            TypedStmt::MatmulInto { c, a, b, m, beta, .. } => {
+                assert!(matches!(c.kind, TypedExprKind::Var(VarId(4))));
+                assert!(matches!(a.kind, TypedExprKind::Var(VarId(5))));
+                assert!(matches!(b.kind, TypedExprKind::Var(VarId(6))));
+                assert!(matches!(m.kind, TypedExprKind::Num(v) if v == 16.0));
+                assert!(matches!(beta.kind, TypedExprKind::Num(v) if v == 1.0));
+            }
+            other => panic!("expected inlined folded MatmulInto, got {other:?}"),
+        }
     }
 }
