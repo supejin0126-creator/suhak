@@ -378,6 +378,15 @@ impl Asm {
         self.emit_rex(true, 0, 0, dst);
         self.text.extend_from_slice(&[0xC1, 0xE0 | (dst & 7), imm]);
     }
+    pub(super) fn shr_ri(&mut self, dst: u8, imm: u8) {
+        self.emit_rex(true, 0, 0, dst);
+        self.text.extend_from_slice(&[0xC1, 0xE8 | (dst & 7), imm]);
+    }
+    pub(super) fn or_rr(&mut self, dst: u8, src: u8) {
+        self.emit_rex(true, src, 0, dst);
+        self.text.push(0x09);
+        self.text.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+    }
     pub(super) fn add_rr(&mut self, dst: u8, src: u8) {
         self.emit_rex(true, src, 0, dst);
         self.text.push(0x01);
@@ -466,6 +475,11 @@ impl Asm {
         self.emit_rex(true, 0, 0, r);
         self.text.push(0xD3);
         self.text.push(0xE0 | (r & 7));
+    }
+    pub(super) fn shr_r_cl(&mut self, r: u8) {
+        self.emit_rex(true, 0, 0, r);
+        self.text.push(0xD3);
+        self.text.push(0xE8 | (r & 7));
     }
     pub(super) fn neg_r32(&mut self, r: u8) {
         self.emit_rex(false, 0, 0, r);
@@ -585,6 +599,12 @@ impl Asm {
     pub(super) fn vblendvpd(&mut self, dst: u8, a: u8, b: u8, mask: u8) {
         self.vex_rr(3, false, true, 1, 0x4B, dst, a, b);
         self.text.push(mask << 4);
+    }
+    pub(super) fn vmovmskpd(&mut self, dst_gpr: u8, src_ymm: u8) {
+        self.vex_rr(1, false, true, 1, 0x50, dst_gpr, 0, src_ymm);
+    }
+    pub(super) fn vmovmskps(&mut self, dst_gpr: u8, src_ymm: u8) {
+        self.vex_rr(1, false, true, 0, 0x50, dst_gpr, 0, src_ymm);
     }
     pub(super) fn vmovsd_load(&mut self, dst: u8, mem: MemBase, disp: i32) {
         self.vex_rm(1, false, false, 3, 0x10, dst, 0, mem, disp);

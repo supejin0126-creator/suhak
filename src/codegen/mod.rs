@@ -182,6 +182,9 @@ struct RtLabels {
     tanh_ymm_f32: Label,
     pow_ymm_f32: Label,
     fmod_sd: Label,
+    fmod_ss: Label,
+    fmod_ymm: Label,
+    fmod_ymm_f32: Label,
     abs_mask: u32,
     neg_mask: u32,
     abs_mask_f32: u32,
@@ -191,6 +194,7 @@ struct RtLabels {
     c_n2: u32,
     c_20: u32,
     c_0125: u32,
+    c_two51: u32,
     c_10: u32,
     c_1e15: u32,
     c_1e_neg5: u32,
@@ -228,6 +232,7 @@ struct RtLabels {
     f32_n2: u32,
     f32_10: u32,
     f32_0125: u32,
+    f32_two22: u32,
     f32_qnan: u32,
     f32_pinf: u32,
     f32_ninf: u32,
@@ -690,6 +695,9 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
         tanh_ymm_f32: a.new_label(),
         pow_ymm_f32: a.new_label(),
         fmod_sd: a.new_label(),
+        fmod_ss: a.new_label(),
+        fmod_ymm: a.new_label(),
+        fmod_ymm_f32: a.new_label(),
         abs_mask: a.intern_f64_bits(0x7FFF_FFFF_FFFF_FFFF),
         neg_mask: a.intern_f64_bits(0x8000_0000_0000_0000),
         abs_mask_f32: a.intern_f32_bits(0x7FFF_FFFF),
@@ -699,6 +707,7 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
         c_n2: a.intern_f64(-2.0),
         c_20: a.intern_f64(20.0),
         c_0125: a.intern_f64(0.125),
+        c_two51: a.intern_f64((1u64 << 51) as f64),
         c_10: a.intern_f64(10.0),
         c_1e15: a.intern_f64(1e15),
         c_1e_neg5: a.intern_f64(1e-5),
@@ -734,6 +743,7 @@ pub fn compile(prog: &TypedProgram, opts: CompileOptions) -> Result<Vec<u8>, Str
         f32_n2: a.intern_f32(-2.0),
         f32_10: a.intern_f32(10.0),
         f32_0125: a.intern_f32(0.125),
+        f32_two22: a.intern_f32((1u32 << 22) as f32),
         f32_qnan: a.intern_f32_bits(0x7FC0_0000),
         f32_pinf: a.intern_f32(f32::INFINITY),
         f32_ninf: a.intern_f32(f32::NEG_INFINITY),
@@ -1184,7 +1194,7 @@ fn vec_expr_depth(e: &VecExpr) -> usize {
         VecExpr::Const(_) | VecExpr::VecElem(_) | VecExpr::Scalar(_) | VecExpr::Temp(_) => 1,
         VecExpr::Unary { expr, .. } => 1 + vec_expr_depth(expr),
         VecExpr::Binary { op, lhs, rhs } => {
-            let extra = if *op == BinOp::Mod { 2 } else { 1 };
+            let extra = if *op == BinOp::Mod { 3 } else { 1 };
             extra + vec_expr_depth(lhs).max(1 + vec_expr_depth(rhs))
         }
         VecExpr::Builtin { op, args } => {
@@ -1317,6 +1327,14 @@ mod tests {
         a.text.clear();
         a.vblendvpd(3, 3, 4, 1); // vblendvpd ymm3, ymm3, ymm4, ymm1
         assert_eq!(&a.text, &[0xC4, 0xE3, 0x65, 0x4B, 0xDC, 0x10]);
+
+        a.text.clear();
+        a.vmovmskpd(0, 0); // vmovmskpd eax, ymm0
+        assert_eq!(&a.text, &[0xC5, 0xFD, 0x50, 0xC0]);
+
+        a.text.clear();
+        a.vmovmskps(0, 0); // vmovmskps eax, ymm0
+        assert_eq!(&a.text, &[0xC5, 0xFC, 0x50, 0xC0]);
     }
 
     #[test]

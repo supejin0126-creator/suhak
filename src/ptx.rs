@@ -728,6 +728,291 @@ L_p32_ret:
         pinf = f32_hex(f32::INFINITY),
         qnan = f32_hex(f32::NAN),
     );
+
+    // FP64 mod(x, y): fast FMA path + bit-exact clz binary remainder fallback
+    let _ = writeln!(
+        out,
+        r#"
+.func (.reg .f64 %res) dev_mod(.reg .f64 %x, .reg .f64 %y) {{
+    .reg .pred %p, %px, %py, %p2, %p3;
+    .reg .f64 %q, %aq, %qi, %ay, %ar;
+    .reg .u64 %ux, %uy, %sx, %ax, %ayu, %ex, %ey, %mx, %my, %tmp;
+    .reg .u32 %lz, %ush, %ex32, %ey32;
+    .reg .s32 %iex, %iey, %sh;
+    testp.finite.f64 %px, %x;
+    testp.finite.f64 %py, %y;
+    and.pred %p, %px, %py;
+    abs.f64 %ay, %y;
+    setp.ne.f64 %p2, %ay, {zero};
+    and.pred %p, %p, %p2;
+    @!%p bra L_m64_slow;
+    div.rn.f64 %q, %x, %y;
+    abs.f64 %aq, %q;
+    setp.lt.f64 %p, %aq, {two51};
+    @!%p bra L_m64_slow;
+    cvt.rzi.f64.f64 %qi, %q;
+    neg.f64 %qi, %qi;
+    fma.rn.f64 %res, %qi, %y, %x;
+    mov.b64 %ux, %x;
+    and.b64 %sx, %ux, 0x8000000000000000;
+    setp.eq.f64 %p, %res, {zero};
+    @%p bra L_m64_z;
+    mov.b64 %tmp, %res;
+    xor.b64 %tmp, %tmp, %sx;
+    and.b64 %tmp, %tmp, 0x8000000000000000;
+    setp.ne.u64 %p2, %tmp, 0;
+    @!%p2 bra L_m64_chk;
+    setp.ne.u64 %p2, %sx, 0;
+    @%p2 sub.rn.f64 %res, %res, %ay;
+    @!%p2 add.rn.f64 %res, %res, %ay;
+L_m64_chk:
+    abs.f64 %ar, %res;
+    setp.ge.f64 %p3, %ar, %ay;
+    @%p3 bra L_m64_slow;
+    setp.eq.f64 %p, %res, {zero};
+    @%p bra L_m64_z;
+    ret;
+L_m64_slow:
+    mov.b64 %ux, %x;
+    mov.b64 %uy, %y;
+    and.b64 %sx, %ux, 0x8000000000000000;
+    and.b64 %ax, %ux, 0x7FFFFFFFFFFFFFFF;
+    and.b64 %ayu, %uy, 0x7FFFFFFFFFFFFFFF;
+    shr.u64 %ex, %ax, 52;
+    shr.u64 %ey, %ayu, 52;
+    setp.eq.u64 %p, %ayu, 0;
+    setp.eq.u64 %p2, %ex, 0x7FF;
+    or.pred %p, %p, %p2;
+    setp.gt.u64 %p3, %ayu, 0x7FF0000000000000;
+    or.pred %p, %p, %p3;
+    @%p bra L_m64_nan;
+    setp.gt.u64 %p, %ax, %ayu;
+    @%p bra L_m64_work;
+    setp.eq.u64 %p, %ax, %ayu;
+    @%p bra L_m64_z;
+    mov.f64 %res, %x;
+    ret;
+L_m64_work:
+    cvt.u32.u64 %ex32, %ex;
+    cvt.s32.u32 %iex, %ex32;
+    setp.ne.u64 %p, %ex, 0;
+    @%p bra L_m64_xn;
+    mov.s32 %iex, 1;
+    mov.u64 %mx, %ax;
+    clz.b64 %lz, %mx;
+    sub.u32 %ush, %lz, 11;
+    shl.b64 %mx, %mx, %ush;
+    cvt.s32.u32 %sh, %ush;
+    sub.s32 %iex, %iex, %sh;
+    bra L_m64_yn;
+L_m64_xn:
+    and.b64 %mx, %ax, 0x000FFFFFFFFFFFFF;
+    or.b64 %mx, %mx, 0x0010000000000000;
+L_m64_yn:
+    cvt.u32.u64 %ey32, %ey;
+    cvt.s32.u32 %iey, %ey32;
+    setp.ne.u64 %p, %ey, 0;
+    @%p bra L_m64_yn_norm;
+    mov.s32 %iey, 1;
+    mov.u64 %my, %ayu;
+    clz.b64 %lz, %my;
+    sub.u32 %ush, %lz, 11;
+    shl.b64 %my, %my, %ush;
+    cvt.s32.u32 %sh, %ush;
+    sub.s32 %iey, %iey, %sh;
+    bra L_m64_red;
+L_m64_yn_norm:
+    and.b64 %my, %ayu, 0x000FFFFFFFFFFFFF;
+    or.b64 %my, %my, 0x0010000000000000;
+L_m64_red:
+    setp.le.s32 %p, %iex, %iey;
+    @%p bra L_m64_red_end;
+    setp.ge.u64 %p2, %mx, %my;
+    @%p2 sub.u64 %mx, %mx, %my;
+    shl.b64 %mx, %mx, 1;
+    sub.s32 %iex, %iex, 1;
+    bra L_m64_red;
+L_m64_red_end:
+    setp.ge.u64 %p2, %mx, %my;
+    @%p2 sub.u64 %mx, %mx, %my;
+    setp.eq.u64 %p, %mx, 0;
+    @%p bra L_m64_z;
+    clz.b64 %lz, %mx;
+    sub.u32 %ush, %lz, 11;
+    shl.b64 %mx, %mx, %ush;
+    cvt.s32.u32 %sh, %ush;
+    sub.s32 %iex, %iex, %sh;
+    setp.gt.s32 %p, %iex, 0;
+    @!%p bra L_m64_sub;
+    cvt.u64.s32 %ex, %iex;
+    shl.b64 %ex, %ex, 52;
+    and.b64 %mx, %mx, 0x000FFFFFFFFFFFFF;
+    or.b64 %ux, %sx, %ex;
+    or.b64 %ux, %ux, %mx;
+    mov.b64 %res, %ux;
+    ret;
+L_m64_sub:
+    mov.s32 %sh, 1;
+    sub.s32 %sh, %sh, %iex;
+    setp.ge.s32 %p, %sh, 54;
+    @%p bra L_m64_z;
+    cvt.u32.s32 %ush, %sh;
+    shr.u64 %mx, %mx, %ush;
+    or.b64 %ux, %sx, %mx;
+    mov.b64 %res, %ux;
+    ret;
+L_m64_z:
+    mov.b64 %res, %sx;
+    ret;
+L_m64_nan:
+    mov.f64 %res, {qnan};
+    ret;
+}}"#,
+        zero = f64_hex(0.0),
+        two51 = f64_hex((1u64 << 51) as f64),
+        qnan = f64_hex(f64::NAN),
+    );
+
+    // FP32 mod(x, y): fast FMA path + bit-exact clz binary remainder fallback
+    let _ = writeln!(
+        out,
+        r#"
+.func (.reg .f32 %res) dev_mod_f32(.reg .f32 %x, .reg .f32 %y) {{
+    .reg .pred %p, %px, %py, %p2, %p3;
+    .reg .f32 %q, %aq, %qi, %ay, %ar;
+    .reg .u32 %ux, %uy, %sx, %ax, %ayu, %ex, %ey, %mx, %my, %tmp, %lz, %ush;
+    .reg .s32 %iex, %iey, %sh;
+    testp.finite.f32 %px, %x;
+    testp.finite.f32 %py, %y;
+    and.pred %p, %px, %py;
+    abs.f32 %ay, %y;
+    setp.ne.f32 %p2, %ay, {zero};
+    and.pred %p, %p, %p2;
+    @!%p bra L_m32_slow;
+    div.rn.f32 %q, %x, %y;
+    abs.f32 %aq, %q;
+    setp.lt.f32 %p, %aq, {two22};
+    @!%p bra L_m32_slow;
+    cvt.rzi.f32.f32 %qi, %q;
+    neg.f32 %qi, %qi;
+    fma.rn.f32 %res, %qi, %y, %x;
+    mov.b32 %ux, %x;
+    and.b32 %sx, %ux, 0x80000000;
+    setp.eq.f32 %p, %res, {zero};
+    @%p bra L_m32_z;
+    mov.b32 %tmp, %res;
+    xor.b32 %tmp, %tmp, %sx;
+    and.b32 %tmp, %tmp, 0x80000000;
+    setp.ne.u32 %p2, %tmp, 0;
+    @!%p2 bra L_m32_chk;
+    setp.ne.u32 %p2, %sx, 0;
+    @%p2 sub.rn.f32 %res, %res, %ay;
+    @!%p2 add.rn.f32 %res, %res, %ay;
+L_m32_chk:
+    abs.f32 %ar, %res;
+    setp.ge.f32 %p3, %ar, %ay;
+    @%p3 bra L_m32_slow;
+    setp.eq.f32 %p, %res, {zero};
+    @%p bra L_m32_z;
+    ret;
+L_m32_slow:
+    mov.b32 %ux, %x;
+    mov.b32 %uy, %y;
+    and.b32 %sx, %ux, 0x80000000;
+    and.b32 %ax, %ux, 0x7FFFFFFF;
+    and.b32 %ayu, %uy, 0x7FFFFFFF;
+    shr.u32 %ex, %ax, 23;
+    shr.u32 %ey, %ayu, 23;
+    setp.eq.u32 %p, %ayu, 0;
+    setp.eq.u32 %p2, %ex, 0xFF;
+    or.pred %p, %p, %p2;
+    setp.gt.u32 %p3, %ayu, 0x7F800000;
+    or.pred %p, %p, %p3;
+    @%p bra L_m32_nan;
+    setp.gt.u32 %p, %ax, %ayu;
+    @%p bra L_m32_work;
+    setp.eq.u32 %p, %ax, %ayu;
+    @%p bra L_m32_z;
+    mov.f32 %res, %x;
+    ret;
+L_m32_work:
+    cvt.s32.u32 %iex, %ex;
+    setp.ne.u32 %p, %ex, 0;
+    @%p bra L_m32_xn;
+    mov.s32 %iex, 1;
+    mov.u32 %mx, %ax;
+    clz.b32 %lz, %mx;
+    sub.u32 %ush, %lz, 8;
+    shl.b32 %mx, %mx, %ush;
+    cvt.s32.u32 %sh, %ush;
+    sub.s32 %iex, %iex, %sh;
+    bra L_m32_yn;
+L_m32_xn:
+    and.b32 %mx, %ax, 0x007FFFFF;
+    or.b32 %mx, %mx, 0x00800000;
+L_m32_yn:
+    cvt.s32.u32 %iey, %ey;
+    setp.ne.u32 %p, %ey, 0;
+    @%p bra L_m32_yn_norm;
+    mov.s32 %iey, 1;
+    mov.u32 %my, %ayu;
+    clz.b32 %lz, %my;
+    sub.u32 %ush, %lz, 8;
+    shl.b32 %my, %my, %ush;
+    cvt.s32.u32 %sh, %ush;
+    sub.s32 %iey, %iey, %sh;
+    bra L_m32_red;
+L_m32_yn_norm:
+    and.b32 %my, %ayu, 0x007FFFFF;
+    or.b32 %my, %my, 0x00800000;
+L_m32_red:
+    setp.le.s32 %p, %iex, %iey;
+    @%p bra L_m32_red_end;
+    setp.ge.u32 %p2, %mx, %my;
+    @%p2 sub.u32 %mx, %mx, %my;
+    shl.b32 %mx, %mx, 1;
+    sub.s32 %iex, %iex, 1;
+    bra L_m32_red;
+L_m32_red_end:
+    setp.ge.u32 %p2, %mx, %my;
+    @%p2 sub.u32 %mx, %mx, %my;
+    setp.eq.u32 %p, %mx, 0;
+    @%p bra L_m32_z;
+    clz.b32 %lz, %mx;
+    sub.u32 %ush, %lz, 8;
+    shl.b32 %mx, %mx, %ush;
+    cvt.s32.u32 %sh, %ush;
+    sub.s32 %iex, %iex, %sh;
+    setp.gt.s32 %p, %iex, 0;
+    @!%p bra L_m32_sub;
+    cvt.u32.s32 %ex, %iex;
+    shl.b32 %ex, %ex, 23;
+    and.b32 %mx, %mx, 0x007FFFFF;
+    or.b32 %ux, %sx, %ex;
+    or.b32 %ux, %ux, %mx;
+    mov.b32 %res, %ux;
+    ret;
+L_m32_sub:
+    mov.s32 %sh, 1;
+    sub.s32 %sh, %sh, %iex;
+    setp.ge.s32 %p, %sh, 25;
+    @%p bra L_m32_z;
+    cvt.u32.s32 %ush, %sh;
+    shr.u32 %mx, %mx, %ush;
+    or.b32 %ux, %sx, %mx;
+    mov.b32 %res, %ux;
+    ret;
+L_m32_z:
+    mov.b32 %res, %sx;
+    ret;
+L_m32_nan:
+    mov.f32 %res, {qnan};
+    ret;
+}}"#,
+        zero = f32_hex(0.0),
+        two22 = f32_hex((1u32 << 22) as f32),
+        qnan = f32_hex(f32::NAN),
+    );
 }
 
 fn fresh_reg(next_reg: &mut usize) -> String {
@@ -781,12 +1066,10 @@ fn emit_vec_expr_ptx(
             let a = emit_vec_expr_ptx(out, lhs, temp_regs, next_reg, is_f32);
             let b = emit_vec_expr_ptx(out, rhs, temp_regs, next_reg, is_f32);
             let r = fresh_reg(next_reg);
+            let suf = if is_f32 { "_f32" } else { "" };
             let _ = writeln!(
                 out,
-                "    {{ .reg .pred %pa, %pb; .reg .{ft} %q, %qi, %nq; \
-                 div.rn.{ft} %q, {a}, {b}; cvt.rzi.{ft}.{ft} %qi, %q; neg.{ft} %nq, %qi; \
-                 fma.rn.{ft} {r}, %nq, {b}, {a}; testp.finite.{ft} %pa, {a}; \
-                 testp.infinite.{ft} %pb, {b}; and.pred %pa, %pa, %pb; selp.{ft} {r}, {a}, {r}, %pa; }}"
+                "    {{ .reg .{ft} %pa, %pb; mov.{ft} %pa, {a}; mov.{ft} %pb, {b}; call.uni ({r}), dev_mod{suf}, (%pa, %pb); }}"
             );
             r
         }
@@ -1817,6 +2100,7 @@ mod tests {
         assert!(ptx.contains(".visible .entry k_vp_0"));
         assert!(ptx.contains(".visible .entry k_vp_1"));
         assert!(ptx.contains("dev_tanh") && ptx.contains("dev_pow_f32"));
+        assert!(ptx.contains("dev_mod") && ptx.contains("dev_mod_f32"));
         assert!(ptx.ends_with('\0'));
 
         let strict_ptx = emit_ptx_module(&[&plan32], true);

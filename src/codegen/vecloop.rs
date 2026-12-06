@@ -341,7 +341,7 @@ impl<'a> Compiler<'a> {
         let n_temps = w.plan.temps.len();
         let depth = plan_max_depth(&w.plan);
         let extra_vec_slots = n_acc.saturating_sub(6);
-        let spill_slots = depth * 2 + 22 + n_temps;
+        let spill_slots = depth * 2 + 28 + n_temps;
         let sub_bytes = (((extra_vec_slots + n_sc + 4) * 8 + spill_slots * 32 + 128 + 15) & !15) + 8;
         self.a.push(RBP);
         self.a.mov_rr(RBP, RSP);
@@ -1157,6 +1157,8 @@ impl<'a> Compiler<'a> {
             } => {
                 let s1 = spill_ymm_base - (spill_depth as i32) * 32;
                 let s2 = s1 - 32;
+                let s3 = s1 - 64;
+                let s4 = s1 - 96;
                 self.eval_vec_expr(
                     lhs,
                     is_f32,
@@ -1186,45 +1188,128 @@ impl<'a> Compiler<'a> {
                     spill_ymm_base,
                     spill_depth + 1,
                 );
+                self.save_ymm(dst, s2, l);
                 let t1 = reg_limit - 2;
                 let t2 = reg_limit - 1;
-                self.restore_ymm(t1, s1, l);
+                self.restore_ymm(t1, s1, l); // t1 = a; dst = b
+                let lbl_slow = self.a.new_label();
+                let lbl_done = self.a.new_label();
                 if is_f32 {
-                    self.a.vbinps_rr(0x5E, t2, t1, dst, l);
-                    self.a.vroundps(t2, t2, 0x0B);
-                    self.a.vfnmadd231ps_rr(t1, t2, dst, l);
-                    self.save_ymm(t1, s2, l);
-                    self.restore_ymm(t2, s1, l);
-                    self.a.vbinps_rr(0x5C, t2, t2, t2, l);
-                    self.a.vcmpps(t2, t2, t2, 0);
+                    self.a.vbinps_rr(0x5E, t2, t1, dst, l); // q = a / b
+                    self.a.vroundps(t2, t2, 0x0B);          // qi = trunc(q)
+                    self.a.vfnmadd231ps_rr(t1, t2, dst, l); // r = a - qi * b
                     self.a
-                        .vbroadcastss_rip(t1, Target::Rdata(self.rt.abs_mask_f32));
-                    self.a.vandps_rr(dst, dst, t1, true);
+                        .vbroadcastss_rip(dst, Target::Rdata(self.rt.abs_mask_f32));
+                    self.a.vandps_rr(t2, t2, dst, true); // |qi|
                     self.a
-                        .vbroadcastss_rip(t1, Target::Rdata(self.rt.f32_pinf));
-                    self.a.vcmpps(dst, dst, t1, 0);
+                        .vbroadcastss_rip(dst, Target::Rdata(self.rt.f32_two22));
+                    self.a.vcmpps(t2, t2, dst, 21); // q_bad = |qi| >= 2^22 or NaN
+                    self.save_ymm(t2, s3, true);
+
+                    // Preserve -0.0 when r == 0 && a < 0
+                    self.a.vxorps_rr(t2, t2, t2, true);
+                    self.a.vcmpps(t2, t1, t2, 0);
+                    self.a
+                        .vbroadcastss_rip(dst, Target::Rdata(self.rt.neg_mask_f32));
+                    self.a.vandps_rr(t2, t2, dst, true);
+                    self.restore_ymm(dst, s1, l); // dst = a
+                    self.a.vandps_rr(t2, t2, dst, true);
+                    self.a.vpor(t1, t1, t2, true);
+
+                    // sign_bad = (r != 0) & ((a ^ r) < 0)
+                    self.a.vxorps_rr(dst, dst, t1, true);
+                    self.a.vxorps_rr(t2, t2, t2, true);
+                    self.a.vcmpps(t2, t1, t2, 12);
                     self.a.vandps_rr(dst, dst, t2, true);
-                    self.restore_ymm(t1, s2, l);
-                    self.restore_ymm(t2, s1, l);
-                    self.a.vblendvps(dst, t1, t2, dst);
-                } else {
-                    self.a.vbin_rr(0x5E, t2, t1, dst, l);
-                    self.a.vroundpd(t2, t2, 0x0B);
-                    self.a.vfnmadd231_rr(t1, t2, dst, l);
-                    self.save_ymm(t1, s2, l);
-                    self.restore_ymm(t2, s1, l);
-                    self.a.vbin_rr(0x5C, t2, t2, t2, l);
-                    self.a.vcmppd(t2, t2, t2, 0);
+                    self.restore_ymm(t2, s3, true);
+                    self.a.vpor(dst, dst, t2, true);
+                    self.save_ymm(dst, s3, true);
+                    self.save_ymm(t1, s4, l);
+
+                    // r_bad = |r| >= |b| or NaN
+                    self.restore_ymm(dst, s2, l);
                     self.a
-                        .vbroadcastsd_rip(t1, Target::Rdata(self.rt.abs_mask));
-                    self.a.vandpd_rr(dst, dst, t1, true);
-                    self.a.vbroadcastsd_rip(t1, Target::Rdata(self.rt.c_pinf));
-                    self.a.vcmppd(dst, dst, t1, 0);
+                        .vbroadcastss_rip(t2, Target::Rdata(self.rt.abs_mask_f32));
+                    self.a.vandps_rr(t1, t1, t2, true);
+                    self.a.vandps_rr(dst, dst, t2, true);
+                    self.a.vcmpps(t1, t1, dst, 21);
+                    self.restore_ymm(t2, s3, true);
+                    self.a.vpor(t1, t1, t2, true);
+                    self.a.vmovmskps(RAX, t1);
+                } else {
+                    self.a.vbin_rr(0x5E, t2, t1, dst, l); // q = a / b
+                    self.a.vroundpd(t2, t2, 0x0B);          // qi = trunc(q)
+                    self.a.vfnmadd231_rr(t1, t2, dst, l); // r = a - qi * b
+                    self.a
+                        .vbroadcastsd_rip(dst, Target::Rdata(self.rt.abs_mask));
+                    self.a.vandpd_rr(t2, t2, dst, true); // |qi|
+                    self.a
+                        .vbroadcastsd_rip(dst, Target::Rdata(self.rt.c_two51));
+                    self.a.vcmppd(t2, t2, dst, 21); // q_bad = |qi| >= 2^51 or NaN
+                    self.save_ymm(t2, s3, true);
+
+                    self.a.vxorpd_rr(t2, t2, t2, true);
+                    self.a.vcmppd(t2, t1, t2, 0);
+                    self.a
+                        .vbroadcastsd_rip(dst, Target::Rdata(self.rt.neg_mask));
+                    self.a.vandpd_rr(t2, t2, dst, true);
+                    self.restore_ymm(dst, s1, l);
+                    self.a.vandpd_rr(t2, t2, dst, true);
+                    self.a.vpor(t1, t1, t2, true);
+
+                    self.a.vxorpd_rr(dst, dst, t1, true);
+                    self.a.vxorpd_rr(t2, t2, t2, true);
+                    self.a.vcmppd(t2, t1, t2, 12);
                     self.a.vandpd_rr(dst, dst, t2, true);
-                    self.restore_ymm(t1, s2, l);
-                    self.restore_ymm(t2, s1, l);
-                    self.a.vblendvpd(dst, t1, t2, dst);
+                    self.restore_ymm(t2, s3, true);
+                    self.a.vpor(dst, dst, t2, true);
+                    self.save_ymm(dst, s3, true);
+                    self.save_ymm(t1, s4, l);
+
+                    self.restore_ymm(dst, s2, l);
+                    self.a
+                        .vbroadcastsd_rip(t2, Target::Rdata(self.rt.abs_mask));
+                    self.a.vandpd_rr(t1, t1, t2, true);
+                    self.a.vandpd_rr(dst, dst, t2, true);
+                    self.a.vcmppd(t1, t1, dst, 21);
+                    self.restore_ymm(t2, s3, true);
+                    self.a.vpor(t1, t1, t2, true);
+                    self.a.vmovmskpd(RAX, t1);
                 }
+                if !l {
+                    self.a.and_ri(RAX, 1);
+                }
+                self.a.test_rr(RAX, RAX);
+                self.a.jcc(Cc::Ne, lbl_slow);
+                self.restore_ymm(dst, s4, l);
+                self.a.jmp(lbl_done);
+
+                self.a.bind(lbl_slow);
+                let live_save_base = spill_ymm_base - ((spill_depth + 5) as i32) * 32;
+                for r in 0..dst {
+                    self.a
+                        .vmovupd_store(MemBase::Reg(RBP), live_save_base - (r as i32) * 32, r);
+                }
+                let rcx_off = live_save_base - 16 * 32;
+                self.a.mov_mr(RBP, rcx_off, RCX);
+                self.restore_ymm(0, s1, l);
+                self.restore_ymm(1, s2, l);
+                let helper = match (l, is_f32) {
+                    (false, false) => self.rt.fmod_sd,
+                    (false, true) => self.rt.fmod_ss,
+                    (true, false) => self.rt.fmod_ymm,
+                    (true, true) => self.rt.fmod_ymm_f32,
+                };
+                self.a.call_lbl(helper);
+                self.a.mov_rm(RCX, RBP, rcx_off);
+                if dst != 0 {
+                    self.a.vmovapd_rr(dst, 0, true);
+                }
+                for r in 0..dst {
+                    self.a
+                        .vmovupd_load(r, MemBase::Reg(RBP), live_save_base - (r as i32) * 32);
+                }
+                self.a.bind(lbl_done);
             }
             VecExpr::Binary { op, lhs, rhs } => {
                 let opcode = match op {

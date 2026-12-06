@@ -672,10 +672,11 @@ impl<'a> Compiler<'a> {
         self.a.vbin_rr(0x59, 2, 2, 3, true);
         self.a.vcmppd(2, 1, 2, 12); // is_odd = (b != 2*trunc(b/2))
 
+        self.a.vandpd_rr(2, 2, 4, true); // is_odd_int = is_odd & is_int
+        self.a.vmovupd_store(MemBase::Reg(RSP), 96, 2);
         self.a.vmovupd_load(1, MemBase::Reg(RSP), 0); // a
         self.a.vxorpd_rr(3, 3, 3, true);
         self.a.vcmppd(3, 1, 3, 1); // a < 0
-        self.a.vandpd_rr(2, 2, 4, true); // is_odd & is_int
         self.a.vandpd_rr(2, 2, 3, true); // (a < 0) & is_odd_int
         self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.neg_mask));
         self.a.vandpd_rr(0, 0, 2, true);
@@ -693,7 +694,7 @@ impl<'a> Compiler<'a> {
         self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.c_qnan));
         self.a.vblendvpd(5, 5, 0, 4);
 
-        // a == 0: b > 0 -> 0.0, b < 0 -> +Inf
+        // a == 0: b > 0 -> +-0.0, b < 0 -> +-Inf (negative if signbit(a) && is_odd_int)
         self.a.vxorpd_rr(0, 0, 0, true);
         self.a.vcmppd(3, 1, 0, 0); // a == 0
         self.a.vcmppd(4, 2, 0, 14); // b > 0
@@ -703,15 +704,31 @@ impl<'a> Compiler<'a> {
         self.a.vandpd_rr(4, 4, 3, true);
         self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.c_pinf));
         self.a.vblendvpd(5, 5, 0, 4);
+        self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.neg_mask));
+        self.a.vandpd_rr(0, 1, 0, true); // signbit(a)
+        self.a.vmovupd_load(4, MemBase::Reg(RSP), 96); // is_odd_int
+        self.a.vandpd_rr(0, 0, 4, true);
+        self.a.vandpd_rr(0, 0, 3, true); // (a == 0) & signbit(a) & is_odd_int
+        self.a.vxorpd_rr(5, 5, 0, true);
 
-        // NaN propagation (then a == 1.0 -> 1.0, b == 0.0 -> 1.0)
+        // NaN propagation, then |a| == 1.0 && |b| == +Inf -> 1.0, a == +1.0 -> 1.0, b == 0.0 -> 1.0
         self.a.vcmppd(3, 1, 1, 3);
         self.a.vcmppd(4, 2, 2, 3);
         self.a.vpor(3, 3, 4, true);
         self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.c_qnan));
         self.a.vblendvpd(5, 5, 0, 3);
 
+        self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.abs_mask));
+        self.a.vandpd_rr(3, 1, 0, true); // |a|
+        self.a.vandpd_rr(4, 2, 0, true); // |b|
         self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.one));
+        self.a.vcmppd(3, 3, 0, 0); // |a| == 1.0
+        self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.c_pinf));
+        self.a.vcmppd(4, 4, 0, 0); // |b| == +Inf
+        self.a.vandpd_rr(3, 3, 4, true);
+        self.a.vbroadcastsd_rip(0, Target::Rdata(self.rt.one));
+        self.a.vblendvpd(5, 5, 0, 3);
+
         self.a.vcmppd(3, 1, 0, 0); // a == 1.0
         self.a.vblendvpd(5, 5, 0, 3);
         self.a.vxorpd_rr(4, 4, 4, true);
@@ -749,10 +766,11 @@ impl<'a> Compiler<'a> {
         self.a.vbinps_rr(0x59, 2, 2, 3, true);
         self.a.vcmpps(2, 1, 2, 12);
 
+        self.a.vandps_rr(2, 2, 4, true);
+        self.a.vmovups_store(MemBase::Reg(RSP), 96, 2);
         self.a.vmovups_load(1, MemBase::Reg(RSP), 0);
         self.a.vxorps_rr(3, 3, 3, true);
         self.a.vcmpps(3, 1, 3, 1);
-        self.a.vandps_rr(2, 2, 4, true);
         self.a.vandps_rr(2, 2, 3, true);
         self.a
             .vbroadcastss_rip(0, Target::Rdata(self.rt.neg_mask_f32));
@@ -779,6 +797,13 @@ impl<'a> Compiler<'a> {
         self.a.vandps_rr(4, 4, 3, true);
         self.a.vbroadcastss_rip(0, Target::Rdata(self.rt.f32_pinf));
         self.a.vblendvps(5, 5, 0, 4);
+        self.a
+            .vbroadcastss_rip(0, Target::Rdata(self.rt.neg_mask_f32));
+        self.a.vandps_rr(0, 1, 0, true);
+        self.a.vmovups_load(4, MemBase::Reg(RSP), 96);
+        self.a.vandps_rr(0, 0, 4, true);
+        self.a.vandps_rr(0, 0, 3, true);
+        self.a.vxorps_rr(5, 5, 0, true);
 
         self.a.vcmpps(3, 1, 1, 3);
         self.a.vcmpps(4, 2, 2, 3);
@@ -786,7 +811,18 @@ impl<'a> Compiler<'a> {
         self.a.vbroadcastss_rip(0, Target::Rdata(self.rt.f32_qnan));
         self.a.vblendvps(5, 5, 0, 3);
 
+        self.a
+            .vbroadcastss_rip(0, Target::Rdata(self.rt.abs_mask_f32));
+        self.a.vandps_rr(3, 1, 0, true);
+        self.a.vandps_rr(4, 2, 0, true);
         self.a.vbroadcastss_rip(0, Target::Rdata(self.rt.f32_one));
+        self.a.vcmpps(3, 3, 0, 0);
+        self.a.vbroadcastss_rip(0, Target::Rdata(self.rt.f32_pinf));
+        self.a.vcmpps(4, 4, 0, 0);
+        self.a.vandps_rr(3, 3, 4, true);
+        self.a.vbroadcastss_rip(0, Target::Rdata(self.rt.f32_one));
+        self.a.vblendvps(5, 5, 0, 3);
+
         self.a.vcmpps(3, 1, 0, 0);
         self.a.vblendvps(5, 5, 0, 3);
         self.a.vxorps_rr(4, 4, 4, true);
@@ -796,24 +832,225 @@ impl<'a> Compiler<'a> {
         self.a.pop(RBP);
         self.a.ret();
 
-        // 5. __rt_fmod_sd(xmm0=a, xmm1=b) -> xmm0
+        // 5. Exact bit-level IEEE fmod helpers (preserves all GPRs & xmm2..15)
         self.a.bind(self.rt.fmod_sd);
-        self.a.vbin_rr(0x5E, 2, 0, 1, false);
-        self.a.vroundsd(2, 2, 0x0B);
-        self.a.vmovapd_rr(3, 0, false);
-        self.a.vfnmadd231_rr(3, 2, 1, false);
-        let lbl_ret_r = self.a.new_label();
-        self.a.vbin_rr(0x5C, 2, 0, 0, false);
-        self.a.vucomisd(2, 2);
-        self.a.jcc(Cc::P, lbl_ret_r);
-        self.a.vmovsd_rip(2, Target::Rdata(self.rt.abs_mask));
-        self.a.vandpd_rr(2, 1, 2, false);
-        self.a.vucomisd_rip(2, Target::Rdata(self.rt.c_pinf));
-        self.a.jcc(Cc::P, lbl_ret_r);
-        self.a.jcc(Cc::Ne, lbl_ret_r);
+        self.emit_fmod_scalar_body(false);
+        self.a.bind(self.rt.fmod_ss);
+        self.emit_fmod_scalar_body(true);
+        self.a.bind(self.rt.fmod_ymm);
+        self.emit_fmod_ymm_wrapper(false);
+        self.a.bind(self.rt.fmod_ymm_f32);
+        self.emit_fmod_ymm_wrapper(true);
+    }
+
+    fn emit_fmod_scalar_body(&mut self, is_f32: bool) {
+        for &r in &[RAX, RCX, RDX, R8, R9, R10, R11] {
+            self.a.push(r);
+        }
+        if is_f32 {
+            self.a.vmovd_r_x(RAX, 0);
+            self.a.vmovd_r_x(RDX, 1);
+        } else {
+            self.a.vmovq_r_x(RAX, 0);
+            self.a.vmovq_r_x(RDX, 1);
+        }
+        let exp_bits: u8 = if is_f32 { 23 } else { 52 };
+        let exp_inf: i32 = if is_f32 { 0xFF } else { 0x7FF };
+        let sign_bit: u64 = if is_f32 {
+            0x8000_0000
+        } else {
+            0x8000_0000_0000_0000
+        };
+        let abs_m: u64 = sign_bit - 1;
+        let inf_bits: u64 = if is_f32 {
+            0x7F80_0000
+        } else {
+            0x7FF0_0000_0000_0000
+        };
+        let bit_m: u64 = 1u64 << exp_bits;
+        let mant_m: u64 = bit_m - 1;
+        let max_sub_shift: i32 = if is_f32 { 25 } else { 54 };
+
+        self.a.mov_ri64(R10, sign_bit);
+        self.a.mov_rr(R8, RAX);
+        self.a.and_rr(R8, R10); // sx
+        self.a.mov_ri64(R10, abs_m);
+        self.a.and_rr(RAX, R10); // ax
+        self.a.and_rr(RDX, R10); // ay
+
+        self.a.mov_rr(RCX, RAX);
+        self.a.shr_ri(RCX, exp_bits); // ex
+        self.a.mov_rr(R9, RDX);
+        self.a.shr_ri(R9, exp_bits); // ey
+
+        let lbl_nan = self.a.new_label();
+        let lbl_ret_x = self.a.new_label();
+        let lbl_ret_zero = self.a.new_label();
+        let lbl_write = self.a.new_label();
+        let lbl_ret = self.a.new_label();
+
+        self.a.test_rr(RDX, RDX);
+        self.a.jcc(Cc::E, lbl_nan);
+        self.a.cmp_ri(RCX, exp_inf);
+        self.a.jcc(Cc::E, lbl_nan);
+        self.a.mov_ri64(R10, inf_bits);
+        self.a.cmp_rr(RDX, R10);
+        self.a.jcc(Cc::A, lbl_nan);
+
+        self.a.cmp_rr(RAX, RDX);
+        self.a.jcc(Cc::B, lbl_ret_x);
+        self.a.jcc(Cc::E, lbl_ret_zero);
+
+        self.a.mov_ri64(R10, mant_m);
+        self.a.mov_ri64(R11, bit_m);
+
+        let lbl_x_norm = self.a.new_label();
+        let lbl_x_sub = self.a.new_label();
+        let lbl_x_ok = self.a.new_label();
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::Ne, lbl_x_norm);
+        self.a.mov_ri32(RCX, 1);
+        self.a.bind(lbl_x_sub);
+        self.a.test_rr(RAX, R11);
+        self.a.jcc(Cc::Ne, lbl_x_ok);
+        self.a.shl_ri(RAX, 1);
+        self.a.dec_r(RCX);
+        self.a.jmp(lbl_x_sub);
+        self.a.bind(lbl_x_norm);
+        self.a.and_rr(RAX, R10);
+        self.a.or_rr(RAX, R11);
+        self.a.bind(lbl_x_ok);
+
+        let lbl_y_norm = self.a.new_label();
+        let lbl_y_sub = self.a.new_label();
+        let lbl_y_ok = self.a.new_label();
+        self.a.test_rr(R9, R9);
+        self.a.jcc(Cc::Ne, lbl_y_norm);
+        self.a.mov_ri32(R9, 1);
+        self.a.bind(lbl_y_sub);
+        self.a.test_rr(RDX, R11);
+        self.a.jcc(Cc::Ne, lbl_y_ok);
+        self.a.shl_ri(RDX, 1);
+        self.a.dec_r(R9);
+        self.a.jmp(lbl_y_sub);
+        self.a.bind(lbl_y_norm);
+        self.a.and_rr(RDX, R10);
+        self.a.or_rr(RDX, R11);
+        self.a.bind(lbl_y_ok);
+
+        let lbl_loop = self.a.new_label();
+        let lbl_loop_done = self.a.new_label();
+        let lbl_no_sub = self.a.new_label();
+        let lbl_after_final = self.a.new_label();
+        self.a.bind(lbl_loop);
+        self.a.cmp_rr(RCX, R9);
+        self.a.jcc(Cc::Le, lbl_loop_done);
+        self.a.cmp_rr(RAX, RDX);
+        self.a.jcc(Cc::B, lbl_no_sub);
+        self.a.sub_rr(RAX, RDX);
+        self.a.bind(lbl_no_sub);
+        self.a.shl_ri(RAX, 1);
+        self.a.dec_r(RCX);
+        self.a.jmp(lbl_loop);
+        self.a.bind(lbl_loop_done);
+        self.a.cmp_rr(RAX, RDX);
+        self.a.jcc(Cc::B, lbl_after_final);
+        self.a.sub_rr(RAX, RDX);
+        self.a.bind(lbl_after_final);
+        self.a.test_rr(RAX, RAX);
+        self.a.jcc(Cc::E, lbl_ret_zero);
+
+        let lbl_renorm = self.a.new_label();
+        let lbl_renorm_done = self.a.new_label();
+        let lbl_sub_out = self.a.new_label();
+        self.a.bind(lbl_renorm);
+        self.a.test_rr(RAX, R11);
+        self.a.jcc(Cc::Ne, lbl_renorm_done);
+        self.a.shl_ri(RAX, 1);
+        self.a.dec_r(RCX);
+        self.a.jmp(lbl_renorm);
+        self.a.bind(lbl_renorm_done);
+        self.a.test_rr(RCX, RCX);
+        self.a.jcc(Cc::Le, lbl_sub_out);
+        self.a.and_rr(RAX, R10);
+        self.a.shl_ri(RCX, exp_bits);
+        self.a.or_rr(RAX, RCX);
+        self.a.or_rr(RAX, R8);
+        self.a.jmp(lbl_write);
+
+        self.a.bind(lbl_sub_out);
+        self.a.mov_ri32(R9, 1);
+        self.a.sub_rr(R9, RCX);
+        self.a.cmp_ri(R9, max_sub_shift);
+        self.a.jcc(Cc::Ae, lbl_ret_zero);
+        self.a.mov_rr(RCX, R9);
+        self.a.shr_r_cl(RAX);
+        self.a.or_rr(RAX, R8);
+
+        self.a.bind(lbl_write);
+        if is_f32 {
+            self.a.vmovd_x_r(0, RAX);
+        } else {
+            self.a.vmovq_x_r(0, RAX);
+        }
+        self.a.jmp(lbl_ret);
+
+        self.a.bind(lbl_ret_zero);
+        if is_f32 {
+            self.a.vmovd_x_r(0, R8);
+        } else {
+            self.a.vmovq_x_r(0, R8);
+        }
+        self.a.jmp(lbl_ret);
+
+        self.a.bind(lbl_nan);
+        if is_f32 {
+            self.a.vmovss_rip(0, Target::Rdata(self.rt.f32_qnan));
+        } else {
+            self.a.vmovsd_rip(0, Target::Rdata(self.rt.c_qnan));
+        }
+        self.a.bind(lbl_ret_x);
+        self.a.bind(lbl_ret);
+        for &r in &[R11, R10, R9, R8, RDX, RCX, RAX] {
+            self.a.pop(r);
+        }
         self.a.ret();
-        self.a.bind(lbl_ret_r);
-        self.a.vmovapd_rr(0, 3, false);
+    }
+
+    fn emit_fmod_ymm_wrapper(&mut self, is_f32: bool) {
+        self.a.push(RBP);
+        self.a.mov_rr(RBP, RSP);
+        self.a.and_ri(RSP, -32);
+        self.a.sub_ri(RSP, 64);
+        let (lanes, step) = if is_f32 { (8, 4) } else { (4, 8) };
+        if is_f32 {
+            self.a.vmovups_store(MemBase::Reg(RSP), 0, 0);
+            self.a.vmovups_store(MemBase::Reg(RSP), 32, 1);
+        } else {
+            self.a.vmovupd_store(MemBase::Reg(RSP), 0, 0);
+            self.a.vmovupd_store(MemBase::Reg(RSP), 32, 1);
+        }
+        for i in 0..lanes {
+            let off = (i * step) as i32;
+            if is_f32 {
+                self.a.vmovss_load(0, MemBase::Reg(RSP), off);
+                self.a.vmovss_load(1, MemBase::Reg(RSP), 32 + off);
+                self.a.call_lbl(self.rt.fmod_ss);
+                self.a.vmovss_store(MemBase::Reg(RSP), off, 0);
+            } else {
+                self.a.vmovsd_load(0, MemBase::Reg(RSP), off);
+                self.a.vmovsd_load(1, MemBase::Reg(RSP), 32 + off);
+                self.a.call_lbl(self.rt.fmod_sd);
+                self.a.vmovsd_store(MemBase::Reg(RSP), off, 0);
+            }
+        }
+        if is_f32 {
+            self.a.vmovups_load(0, MemBase::Reg(RSP), 0);
+        } else {
+            self.a.vmovupd_load(0, MemBase::Reg(RSP), 0);
+        }
+        self.a.mov_rr(RSP, RBP);
+        self.a.pop(RBP);
         self.a.ret();
     }
 }
