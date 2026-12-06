@@ -13,6 +13,8 @@ pub enum TokenKind {
     While,
     If,
     Else,
+    Break,
+    Continue,
     LParen,
     RParen,
     LBrace,
@@ -26,6 +28,8 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
+    Bang,
     Eq,
     EqEq,
     BangEq,
@@ -33,6 +37,8 @@ pub enum TokenKind {
     LtEq,
     Gt,
     GtEq,
+    AndAnd,
+    OrOr,
     Eof,
 }
 
@@ -160,6 +166,10 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Slash
                 }
+                '%' => {
+                    self.bump();
+                    TokenKind::Percent
+                }
                 '.' => {
                     self.bump();
                     if self.peek() == Some('.') {
@@ -184,7 +194,25 @@ impl<'a> Lexer<'a> {
                         self.bump();
                         TokenKind::BangEq
                     } else {
-                        return Err(self.err(span, "unexpected '!'"));
+                        TokenKind::Bang
+                    }
+                }
+                '&' => {
+                    self.bump();
+                    if self.peek() == Some('&') {
+                        self.bump();
+                        TokenKind::AndAnd
+                    } else {
+                        return Err(self.err(span, "unexpected '&' (use '&&')"));
+                    }
+                }
+                '|' => {
+                    self.bump();
+                    if self.peek() == Some('|') {
+                        self.bump();
+                        TokenKind::OrOr
+                    } else {
+                        return Err(self.err(span, "unexpected '|' (use '||')"));
                     }
                 }
                 '<' => {
@@ -311,6 +339,8 @@ impl<'a> Lexer<'a> {
             "while" => TokenKind::While,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
             ident => TokenKind::Ident(ident.to_string()),
         }
     }
@@ -347,5 +377,26 @@ mod tests {
     fn lex_string_escapes() {
         let toks = tokenize(r#""a\nb\tc\"d\\e""#).unwrap();
         assert_eq!(toks[0].kind, TokenKind::Str("a\nb\tc\"d\\e".into()));
+    }
+
+    #[test]
+    fn lex_v4_ops_and_keywords() {
+        let toks = tokenize("break continue % ! != && ||").unwrap();
+        let kinds: Vec<_> = toks.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Break,
+                TokenKind::Continue,
+                TokenKind::Percent,
+                TokenKind::Bang,
+                TokenKind::BangEq,
+                TokenKind::AndAnd,
+                TokenKind::OrOr,
+                TokenKind::Eof,
+            ]
+        );
+        assert!(tokenize("a & b").is_err());
+        assert!(tokenize("a | b").is_err());
     }
 }

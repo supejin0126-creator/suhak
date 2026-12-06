@@ -3,8 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 fn suhak_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_suhak"))
@@ -508,6 +510,7 @@ fn count_suhak_temps() -> usize {
 
 #[test]
 fn cli_run_and_compile_errors_cleanup() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("cli");
     let ok_path = dir.write("ok.math", "print(7 * 6)\n");
     let before = count_suhak_temps();
@@ -817,6 +820,7 @@ print(sum(y))
     assert_num_eq(&out_lines[1], 1024.0 * 7.0, 1e-2);
 
     // 3. `suhak run` with diagnostic flags forwards stderr & cleans up temp exe
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = count_suhak_temps();
     let run_cli = Command::new(suhak_bin())
         .args(["run", math_path.to_str().unwrap(), "--dump-ir", "--trace-tier"])
@@ -827,4 +831,295 @@ print(sum(y))
     assert!(r_err.contains("VecPlan<f32>"));
     assert!(r_err.contains("CPU-") || r_err.contains("GPU-PTX"));
     assert_eq!(before, count_suhak_temps(), "temp exe leaked after diag run");
+}
+
+#[test]
+fn v4_break_continue_rc_and_logical_ops() {
+    let lines = run_ok_lines(
+        "v4_ctrl_ops",
+        r#"
+fn inc(c) {
+    c[0] = c[0] + 1.0
+    return 1.0
+}
+
+// Precedence, %, !, short-circuit && and ||
+let cnt = vec(1, 0.0)
+print(!0)
+print(!5)
+print(!(0.0 / 0.0))
+print(!!5)
+print(7.5 % 2.0)
+print(-7 % 3)
+print(0 && inc(cnt))
+print(1 || inc(cnt))
+print((0.0 / 0.0) && inc(cnt))
+print(cnt[0])
+print(1 && inc(cnt))
+print(0 || inc(cnt))
+print(cnt[0])
+
+// Short-circuit RHS conditional string temps must neither crash nor leak
+let s_base = "hi"
+let sc_ok = 0.0
+for i in 0..20000 {
+    let a = (i % 2 == 0) && ((s_base + "!") == "hi!")
+    let b = (i % 2 == 0) || ((s_base + "?") == "hi?")
+    sc_ok = sc_ok + a + b
+}
+print(sc_ok)
+
+// break and continue in for/while + inner managed scope cleanup
+let sum_for = 0.0
+for i in 0..10 {
+    let s = s_base + "_loop"
+    if i % 2 == 0 {
+        let inner = vec(8, 1.0)
+        continue
+    }
+    if i > 6 {
+        let exit_v = vec(8, 2.0)
+        break
+    }
+    sum_for = sum_for + i + (len(s) - 7)
+}
+print(sum_for)
+
+let wi = 0
+let sum_w = 0.0
+while wi < 10 {
+    wi = wi + 1
+    let tag = s_base + "_w"
+    if wi == 2 { continue }
+    if wi == 6 { break }
+    sum_w = sum_w + wi + (len(tag) - 4)
+}
+print(sum_w)
+"#,
+    );
+    assert_num_eq(&lines[0], 1.0, 1e-9);
+    assert_num_eq(&lines[1], 0.0, 1e-9);
+    assert_num_eq(&lines[2], 1.0, 1e-9);
+    assert_num_eq(&lines[3], 1.0, 1e-9);
+    assert_num_eq(&lines[4], 1.5, 1e-9);
+    assert_num_eq(&lines[5], -1.0, 1e-9);
+    assert_num_eq(&lines[6], 0.0, 1e-9);
+    assert_num_eq(&lines[7], 1.0, 1e-9);
+    assert_num_eq(&lines[8], 0.0, 1e-9);
+    assert_num_eq(&lines[9], 0.0, 1e-9);
+    assert_num_eq(&lines[10], 1.0, 1e-9);
+    assert_num_eq(&lines[11], 1.0, 1e-9);
+    assert_num_eq(&lines[12], 2.0, 1e-9);
+    assert_num_eq(&lines[13], 30000.0, 1e-9);
+    // sum_for: i = 1, 3, 5 => 1+3+5 = 9
+    assert_num_eq(&lines[14], 9.0, 1e-9);
+    // sum_w: wi = 1, 3, 4, 5 => 13
+    assert_num_eq(&lines[15], 13.0, 1e-9);
+}
+
+#[test]
+fn v4_pow_tanh_floor_and_mod_vectorized() {
+    let lines = run_ok_lines(
+        "v4_math",
+        r#"
+// Scalar edge cases and high accuracy
+print(pow(2.0, 10.0))
+print(pow(-2.0, 3.0))
+print(pow(-2.0, 0.5))
+print(pow(-5.0, 0.0))
+print(pow(0.0, 0.0))
+print(pow(0.0, 2.0))
+print(pow(0.0, -2.0))
+print(pow(2.5, -1.75))
+print(tanh(1e-8))
+print(tanh(0.75))
+print(tanh(50.0))
+print(tanh(-50.0))
+print(floor(2.9))
+print(floor(-2.1))
+print(floor(-2.0))
+
+// Vectorized FP64 (small + GPU size)
+let a64 = vec(17, 1.5)
+let b64 = vec(17)
+for i in 0..17 {
+    b64[i] = pow(a64[i], 2.5) + tanh(0.5) + floor(3.7) - (7.5 % 2.0)
+}
+print(sum(b64))
+
+let g64 = vec(100000, 0.8)
+let out64 = vec(100000)
+for i in 0..100000 {
+    out64[i] = pow(g64[i], 3.0) + tanh(g64[i]) + floor(g64[i] * 5.0) + (g64[i] % 0.3)
+}
+print(sum(out64))
+
+// Vectorized FP32 (GPU size)
+let g32 = vec32(100000, 0.8)
+let out32 = vec32(100000)
+for i in 0..100000 {
+    out32[i] = pow(g32[i], 3.0) + tanh(g32[i]) + floor(g32[i] * 5.0) + (g32[i] % 0.3)
+}
+print(sum(out32))
+"#,
+    );
+    assert_num_eq(&lines[0], 1024.0, 1e-9);
+    assert_num_eq(&lines[1], -8.0, 1e-9);
+    assert_eq!(lines[2], "NaN");
+    assert_num_eq(&lines[3], 1.0, 1e-9);
+    assert_num_eq(&lines[4], 1.0, 1e-9);
+    assert_num_eq(&lines[5], 0.0, 1e-9);
+    assert_eq!(lines[6], "Inf");
+    assert_num_eq(&lines[7], 2.5_f64.powf(-1.75), 1e-12);
+    assert_num_eq(&lines[8], 1e-8_f64.tanh(), 1e-16);
+    assert_num_eq(&lines[9], 0.75_f64.tanh(), 1e-12);
+    assert_num_eq(&lines[10], 1.0, 1e-12);
+    assert_num_eq(&lines[11], -1.0, 1e-12);
+    assert_num_eq(&lines[12], 2.0, 1e-9);
+    assert_num_eq(&lines[13], -3.0, 1e-9);
+    assert_num_eq(&lines[14], -2.0, 1e-9);
+
+    let elem64 = 1.5_f64.powf(2.5) + 0.5_f64.tanh() + 3.0 - 1.5;
+    assert_num_eq(&lines[15], 17.0 * elem64, 1e-10);
+    let g_elem = 0.8_f64.powf(3.0) + 0.8_f64.tanh() + 4.0 + (0.8 % 0.3);
+    assert_num_eq(&lines[16], 100000.0 * g_elem, 1e-6);
+    assert_num_eq(&lines[17], 100000.0 * g_elem, 1.0);
+}
+
+#[test]
+fn v4_kernel_fusion_and_strict_fp32_precision() {
+    let dir = TempDir::new("v4_fusion");
+    let fused_src = r#"
+let n = 1025
+let a = vec(n, 2.0)
+let b = vec(n, 3.0)
+let t = vec(n)
+let out = vec(n)
+for i in 0..n {
+    t[i] = 1.5 * a[i] + b[i]
+}
+for i in 0..n {
+    out[i] = t[i] * t[i] + 1.0
+}
+let acc = 0.0
+for i in 0..n {
+    acc = acc + out[i] * a[i]
+}
+print(t[0])
+print(out[0])
+print(acc)
+
+// Non-fusible offset alias hazard must NOT mis-fuse
+let h = vec(10, 1.0)
+let u = vec(10)
+for i in 0..8 {
+    u[i] = h[i] + 1.0
+}
+for i in 0..8 {
+    h[i + 1] = u[i] * 2.0
+}
+print(h[1])
+print(h[8])
+"#;
+    let fused_path = dir.write("fused.math", fused_src);
+    let fused_exe = dir.0.join("fused.exe");
+    let b = Command::new(suhak_bin())
+        .args([
+            "build",
+            fused_path.to_str().unwrap(),
+            "-o",
+            fused_exe.to_str().unwrap(),
+            "--dump-ir",
+        ])
+        .output()
+        .unwrap();
+    assert!(b.status.success());
+    let ir = String::from_utf8_lossy(&b.stderr);
+    assert!(
+        ir.contains("FusedReduce") || ir.contains("temps=[t0="),
+        "expected fused VecPlan in IR dump, got:\n{ir}"
+    );
+    let out = Command::new(&fused_exe).output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<_> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_num_eq(&lines[0], 6.0, 1e-9);
+    assert_num_eq(&lines[1], 37.0, 1e-9);
+    assert_num_eq(&lines[2], 1025.0 * 74.0, 1e-6);
+    assert_num_eq(&lines[3], 4.0, 1e-9);
+    assert_num_eq(&lines[4], 4.0, 1e-9);
+
+    // `--strict-fp32` preserves 23-bit mantissa precision lost under 10-bit TF32 WMMA
+    let prec_src = r#"
+let n = 256
+let a = vec32(n * n, 1.0 + 1.0 / 4096.0)
+let b = vec32(n * n, 1.0)
+let c = matmul32(a, b, n)
+print(c[0])
+print(c[n * n - 1])
+"#;
+    let prec_path = dir.write("strict32.math", prec_src);
+    let exe_strict = dir.0.join("strict.exe");
+    let bs = Command::new(suhak_bin())
+        .args([
+            "build",
+            prec_path.to_str().unwrap(),
+            "-o",
+            exe_strict.to_str().unwrap(),
+            "--strict-fp32",
+            "--trace-tier",
+            "--dump-ptx",
+        ])
+        .output()
+        .unwrap();
+    assert!(bs.status.success());
+    let ptx_err = String::from_utf8_lossy(&bs.stderr);
+    assert!(ptx_err.contains("k_matmul32_fp32"), "expected strict FP32 kernel in PTX:\n{ptx_err}");
+
+    let rs = Command::new(&exe_strict).output().unwrap();
+    assert!(rs.status.success());
+    let trace = String::from_utf8_lossy(&rs.stderr);
+    assert!(
+        trace.contains("GPU-PTX-FP32-MM") || trace.contains("CPU-"),
+        "expected FP32 matmul trace, got:\n{trace}"
+    );
+    let rlines: Vec<_> = String::from_utf8(rs.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_num_eq(&rlines[0], 256.0625, 1e-5);
+    assert_num_eq(&rlines[1], 256.0625, 1e-5);
+}
+
+#[test]
+fn v4_examples_demos_run_and_verify() {
+    let _guard = RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, strict, expect_idx, expect_val, tol) in [
+        ("examples/mlp.math", false, 7usize, 256.0_f64, 0.5_f64),
+        ("examples/mlp.math", true, 7usize, 256.0_f64, 1e-3_f64),
+        ("examples/heat2d.math", false, 2usize, 300.0_f64, 299.0_f64),
+        ("examples/nbody.math", false, 7usize, 0.0_f64, 1e-2_f64),
+    ] {
+        let mut cmd = Command::new(suhak_bin());
+        cmd.arg("run").arg(path);
+        if strict {
+            cmd.arg("--strict-fp32");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{path} (strict={strict}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<_> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| s.trim().to_string())
+            .collect();
+        assert_num_eq(&lines[expect_idx], expect_val, tol);
+    }
 }

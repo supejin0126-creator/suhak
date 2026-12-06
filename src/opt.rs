@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinOp, Builtin, FmaOp, FnId, Type, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt,
-    UnOp, VarId, VarInfo, VecAccess, VecBuiltin, VecExpr, VecLoopKind, VecPlan,
+    UnOp, VarId, VarInfo, VecAccess, VecBuiltin, VecExpr, VecLoopKind, VecPlan, VecStore,
 };
 
 pub fn optimize(mut prog: TypedProgram) -> TypedProgram {
@@ -58,8 +58,10 @@ fn vectorize_and_contract(
     vars: &[VarInfo],
     vec_params: &[VarId],
 ) -> Vec<TypedStmt> {
-    let aliases = AliasSet::build(&stmts, vars.len(), vec_params);
-    let vectorized = vectorize_stmts(stmts, vars, &aliases);
+    let mut env = AliasEnv::new(vars.len(), vec_params);
+    let mut outer_uses = HashMap::new();
+    collect_var_counts(&stmts, vars, &mut outer_uses);
+    let vectorized = vectorize_stmts_env(stmts, vars, &outer_uses, &mut env);
     contract_stmts(vectorized)
 }
 
@@ -117,7 +119,7 @@ fn stmts_touch_non_math(stmts: &[TypedStmt]) -> bool {
         TypedStmt::Return(Some(e)) => expr_touches_non_math(e),
         TypedStmt::Return(None) => false,
         TypedStmt::VoidCall { args, .. } => args.iter().any(expr_touches_non_math),
-        TypedStmt::VecLoop(_) => false,
+        TypedStmt::Break | TypedStmt::Continue | TypedStmt::VecLoop(_) => false,
     })
 }
 
@@ -171,7 +173,7 @@ fn stmts_call_any(stmts: &[TypedStmt], flags: &[bool]) -> bool {
                 || stmts_call_any(else_body, flags)
         }
         TypedStmt::Return(Some(e)) | TypedStmt::Print(e) => expr_calls_any(e, flags),
-        TypedStmt::Return(None) | TypedStmt::VecLoop(_) => false,
+        TypedStmt::Return(None) | TypedStmt::Break | TypedStmt::Continue | TypedStmt::VecLoop(_) => false,
         TypedStmt::VoidCall { func, args } => {
             flags[func.0 as usize] || args.iter().any(|a| expr_calls_any(a, flags))
         }
@@ -236,7 +238,10 @@ fn collect_callees_stmts(stmts: &[TypedStmt], out: &mut Vec<usize>) {
                     collect_callees_expr(a, out);
                 }
             }
-            TypedStmt::Return(None) | TypedStmt::VecLoop(_) => {}
+            TypedStmt::Return(None)
+            | TypedStmt::Break
+            | TypedStmt::Continue
+            | TypedStmt::VecLoop(_) => {}
         }
     }
 }
@@ -309,7 +314,15 @@ fn has_return_in_loop(stmts: &[TypedStmt], in_loop: bool) -> bool {
             else_body,
             ..
         } => has_return_in_loop(then_body, in_loop) || has_return_in_loop(else_body, in_loop),
-        _ => false,
+        TypedStmt::Let { .. }
+        | TypedStmt::Assign { .. }
+        | TypedStmt::IndexAssign { .. }
+        | TypedStmt::Break
+        | TypedStmt::Continue
+        | TypedStmt::VoidCall { .. }
+        | TypedStmt::Print(_)
+        | TypedStmt::Expr(_)
+        | TypedStmt::VecLoop(_) => false,
     })
 }
 
@@ -364,7 +377,15 @@ fn stmts_has_return(stmts: &[TypedStmt]) -> bool {
             else_body,
             ..
         } => stmts_has_return(then_body) || stmts_has_return(else_body),
-        _ => false,
+        TypedStmt::Break
+        | TypedStmt::Continue
+        | TypedStmt::Let { .. }
+        | TypedStmt::Assign { .. }
+        | TypedStmt::IndexAssign { .. }
+        | TypedStmt::VoidCall { .. }
+        | TypedStmt::Print(_)
+        | TypedStmt::Expr(_)
+        | TypedStmt::VecLoop(_) => false,
     })
 }
 
@@ -403,6 +424,10 @@ fn is_var_reassigned_in_stmts(stmts: &[TypedStmt], target: VarId) -> bool {
             else_body,
             ..
         } => is_var_reassigned_in_stmts(then_body, target) || is_var_reassigned_in_stmts(else_body, target),
+        TypedStmt::VecLoop(VecPlan {
+            kind: VecLoopKind::ReduceSum { acc, .. },
+            ..
+        }) => *acc == target,
         _ => false,
     })
 }
@@ -620,6 +645,8 @@ fn remap_stmts(stmts: Vec<TypedStmt>, vmap: &HashMap<VarId, TypedExpr>) -> Vec<T
                 }
                 TypedStmt::VecLoop(plan)
             }
+            TypedStmt::Break => TypedStmt::Break,
+            TypedStmt::Continue => TypedStmt::Continue,
         })
         .collect()
 }
@@ -731,6 +758,18 @@ fn instantiate_fn(
     }
 }
 
+fn stmts_has_continue_here(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        TypedStmt::Continue => true,
+        TypedStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_has_continue_here(then_body) || stmts_has_continue_here(else_body),
+        _ => false,
+    })
+}
+
 fn inline_expr(
     e: TypedExpr,
     pre: &mut Vec<TypedStmt>,
@@ -738,41 +777,43 @@ fn inline_expr(
     fns: &[TypedFn],
     inlineable: &[bool],
     depth: usize,
+    allow_inline: bool,
 ) -> TypedExpr {
     let ty = e.ty;
     let kind = match e.kind {
         TypedExprKind::Index { target, index } => TypedExprKind::Index {
-            target: Box::new(inline_expr(*target, pre, vars, fns, inlineable, depth)),
-            index: Box::new(inline_expr(*index, pre, vars, fns, inlineable, depth)),
+            target: Box::new(inline_expr(*target, pre, vars, fns, inlineable, depth, allow_inline)),
+            index: Box::new(inline_expr(*index, pre, vars, fns, inlineable, depth, allow_inline)),
         },
         TypedExprKind::Unary { op, expr } => TypedExprKind::Unary {
             op,
-            expr: Box::new(inline_expr(*expr, pre, vars, fns, inlineable, depth)),
+            expr: Box::new(inline_expr(*expr, pre, vars, fns, inlineable, depth, allow_inline)),
         },
-        TypedExprKind::Binary { op, lhs, rhs } => TypedExprKind::Binary {
-            op,
-            lhs: Box::new(inline_expr(*lhs, pre, vars, fns, inlineable, depth)),
-            rhs: Box::new(inline_expr(*rhs, pre, vars, fns, inlineable, depth)),
-        },
+        TypedExprKind::Binary { op, lhs, rhs } => {
+            let lhs = Box::new(inline_expr(*lhs, pre, vars, fns, inlineable, depth, allow_inline));
+            let rhs_allow = allow_inline && !matches!(op, BinOp::And | BinOp::Or);
+            let rhs = Box::new(inline_expr(*rhs, pre, vars, fns, inlineable, depth, rhs_allow));
+            TypedExprKind::Binary { op, lhs, rhs }
+        }
         TypedExprKind::Builtin { op, args } => TypedExprKind::Builtin {
             op,
             args: args
                 .into_iter()
-                .map(|a| inline_expr(a, pre, vars, fns, inlineable, depth))
+                .map(|a| inline_expr(a, pre, vars, fns, inlineable, depth, allow_inline))
                 .collect(),
         },
         TypedExprKind::Fma { op, a, b, c } => TypedExprKind::Fma {
             op,
-            a: Box::new(inline_expr(*a, pre, vars, fns, inlineable, depth)),
-            b: Box::new(inline_expr(*b, pre, vars, fns, inlineable, depth)),
-            c: Box::new(inline_expr(*c, pre, vars, fns, inlineable, depth)),
+            a: Box::new(inline_expr(*a, pre, vars, fns, inlineable, depth, allow_inline)),
+            b: Box::new(inline_expr(*b, pre, vars, fns, inlineable, depth, allow_inline)),
+            c: Box::new(inline_expr(*c, pre, vars, fns, inlineable, depth, allow_inline)),
         },
         TypedExprKind::Call { func, args } => {
             let args: Vec<_> = args
                 .into_iter()
-                .map(|a| inline_expr(a, pre, vars, fns, inlineable, depth))
+                .map(|a| inline_expr(a, pre, vars, fns, inlineable, depth, allow_inline))
                 .collect();
-            if depth < 8 && inlineable[func.0 as usize] {
+            if allow_inline && depth < 8 && inlineable[func.0 as usize] {
                 let (stmts, ret_opt) = instantiate_fn(func, args, vars, fns, inlineable, depth);
                 pre.extend(stmts);
                 return ret_opt.expect("value Call to void fn");
@@ -798,16 +839,16 @@ fn inline_stmts(
     for stmt in stmts {
         match stmt {
             TypedStmt::Let { var, value } => {
-                let value = inline_expr(value, &mut out, vars, fns, inlineable, depth);
+                let value = inline_expr(value, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::Let { var, value });
             }
             TypedStmt::Assign { var, value } => {
-                let value = inline_expr(value, &mut out, vars, fns, inlineable, depth);
+                let value = inline_expr(value, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::Assign { var, value });
             }
             TypedStmt::IndexAssign { vec, index, value } => {
-                let index = inline_expr(index, &mut out, vars, fns, inlineable, depth);
-                let value = inline_expr(value, &mut out, vars, fns, inlineable, depth);
+                let index = inline_expr(index, &mut out, vars, fns, inlineable, depth, true);
+                let value = inline_expr(value, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::IndexAssign { vec, index, value });
             }
             TypedStmt::For {
@@ -816,8 +857,8 @@ fn inline_stmts(
                 end,
                 body,
             } => {
-                let start = inline_expr(start, &mut out, vars, fns, inlineable, depth);
-                let end = inline_expr(end, &mut out, vars, fns, inlineable, depth);
+                let start = inline_expr(start, &mut out, vars, fns, inlineable, depth, true);
+                let end = inline_expr(end, &mut out, vars, fns, inlineable, depth, true);
                 let body = inline_stmts(body, vars, fns, inlineable, depth);
                 out.push(TypedStmt::For {
                     var,
@@ -828,9 +869,29 @@ fn inline_stmts(
             }
             TypedStmt::While { cond, body } => {
                 let mut cond_pre = Vec::new();
-                let cond = inline_expr(cond, &mut cond_pre, vars, fns, inlineable, depth);
+                let cond = inline_expr(cond, &mut cond_pre, vars, fns, inlineable, depth, true);
                 let mut body = inline_stmts(body, vars, fns, inlineable, depth);
                 if !cond_pre.is_empty() {
+                    if stmts_has_continue_here(&body) {
+                        let mut new_body = cond_pre;
+                        new_body.push(TypedStmt::If {
+                            cond: TypedExpr {
+                                kind: TypedExprKind::Unary {
+                                    op: UnOp::Not,
+                                    expr: Box::new(cond),
+                                },
+                                ty: Type::Num,
+                            },
+                            then_body: vec![TypedStmt::Break],
+                            else_body: Vec::new(),
+                        });
+                        new_body.extend(body);
+                        out.push(TypedStmt::While {
+                            cond: num_expr(1.0),
+                            body: new_body,
+                        });
+                        continue;
+                    }
                     out.extend(cond_pre.clone());
                     body.extend(cond_pre);
                 }
@@ -841,7 +902,7 @@ fn inline_stmts(
                 then_body,
                 else_body,
             } => {
-                let cond = inline_expr(cond, &mut out, vars, fns, inlineable, depth);
+                let cond = inline_expr(cond, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::If {
                     cond,
                     then_body: inline_stmts(then_body, vars, fns, inlineable, depth),
@@ -849,13 +910,13 @@ fn inline_stmts(
                 });
             }
             TypedStmt::Return(opt) => {
-                let opt = opt.map(|e| inline_expr(e, &mut out, vars, fns, inlineable, depth));
+                let opt = opt.map(|e| inline_expr(e, &mut out, vars, fns, inlineable, depth, true));
                 out.push(TypedStmt::Return(opt));
             }
             TypedStmt::VoidCall { func, args } => {
                 let args: Vec<_> = args
                     .into_iter()
-                    .map(|a| inline_expr(a, &mut out, vars, fns, inlineable, depth))
+                    .map(|a| inline_expr(a, &mut out, vars, fns, inlineable, depth, true))
                     .collect();
                 if inlineable[func.0 as usize] {
                     let (stmts, _) = instantiate_fn(func, args, vars, fns, inlineable, depth);
@@ -865,14 +926,16 @@ fn inline_stmts(
                 }
             }
             TypedStmt::Print(e) => {
-                let e = inline_expr(e, &mut out, vars, fns, inlineable, depth);
+                let e = inline_expr(e, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::Print(e));
             }
             TypedStmt::Expr(e) => {
-                let e = inline_expr(e, &mut out, vars, fns, inlineable, depth);
+                let e = inline_expr(e, &mut out, vars, fns, inlineable, depth, true);
                 out.push(TypedStmt::Expr(e));
             }
             TypedStmt::VecLoop(p) => out.push(TypedStmt::VecLoop(p)),
+            TypedStmt::Break => out.push(TypedStmt::Break),
+            TypedStmt::Continue => out.push(TypedStmt::Continue),
         }
     }
     out
@@ -943,7 +1006,28 @@ fn count_var_in_stmts(stmts: &[TypedStmt], target: VarId) -> usize {
             TypedStmt::VoidCall { args, .. } => {
                 args.iter().map(|a| count_var_in_expr(a, target)).sum()
             }
-            _ => 0,
+            TypedStmt::VecLoop(plan) => {
+                let mut c = count_var_in_expr(&plan.start, target)
+                    + count_var_in_expr(&plan.end, target);
+                for acc in &plan.accesses {
+                    if acc.vec == target {
+                        c += 1;
+                    }
+                    if let Some(b) = &acc.base {
+                        c += count_var_in_expr(b, target);
+                    }
+                }
+                for sc in &plan.scalars {
+                    c += count_var_in_expr(sc, target);
+                }
+                if let VecLoopKind::ReduceSum { acc, .. } = &plan.kind {
+                    if *acc == target {
+                        c += 1;
+                    }
+                }
+                c
+            }
+            TypedStmt::Return(None) | TypedStmt::Break | TypedStmt::Continue => 0,
         })
         .sum()
 }
@@ -969,6 +1053,9 @@ fn is_propagatable_rhs(e: &TypedExpr) -> bool {
                     | Builtin::Cos
                     | Builtin::Exp
                     | Builtin::Log
+                    | Builtin::Pow
+                    | Builtin::Tanh
+                    | Builtin::Floor
                     | Builtin::Fma
             ) && args.iter().all(is_propagatable_rhs)
                 || (*op == Builtin::Len && args.len() == 1 && args[0].ty.is_vec())
@@ -1135,53 +1222,135 @@ fn prop_for_locals(stmts: Vec<TypedStmt>, vars: &[VarInfo]) -> Vec<TypedStmt> {
     prop_for_locals_in_list(stmts, &counts, vars)
 }
 
-// --- Alias analysis for Vec variables ---
+// --- Alias analysis for Vec variables (swap-safe simultaneous alias tracking) ---
 
-struct AliasSet {
-    parent: Vec<usize>,
+#[derive(Clone)]
+struct AliasEnv {
+    sym: Vec<usize>,
+    next_sym: usize,
 }
 
-impl AliasSet {
-    fn build(stmts: &[TypedStmt], n_vars: usize, vec_params: &[VarId]) -> Self {
-        let mut uf = Self {
-            parent: (0..n_vars).collect(),
+impl AliasEnv {
+    fn new(n_vars: usize, vec_params: &[VarId]) -> Self {
+        let mut sym: Vec<usize> = (0..n_vars).collect();
+        if let Some((&first, rest)) = vec_params.split_first() {
+            let p0 = sym[first.0 as usize];
+            for &p in rest {
+                sym[p.0 as usize] = p0;
+            }
+        }
+        Self {
+            sym,
+            next_sym: n_vars,
+        }
+    }
+
+    fn fresh(&mut self) -> usize {
+        let id = self.next_sym;
+        self.next_sym += 1;
+        id
+    }
+
+    fn merge_syms(&mut self, keep: usize, drop: usize) {
+        if keep != drop {
+            for s in &mut self.sym {
+                if *s == drop {
+                    *s = keep;
+                }
+            }
+        }
+    }
+
+    fn step_assign(&mut self, var: VarId, value: &TypedExpr) {
+        if !value.ty.is_vec() {
+            return;
+        }
+        let v = var.0 as usize;
+        match &value.kind {
+            TypedExprKind::Var(src) => self.sym[v] = self.sym[src.0 as usize],
+            TypedExprKind::Call { args, .. } => {
+                let mut merged: Option<usize> = None;
+                for a in args {
+                    if a.ty.is_vec() {
+                        if let TypedExprKind::Var(av) = a.kind {
+                            let s = self.sym[av.0 as usize];
+                            match merged {
+                                None => merged = Some(s),
+                                Some(k) => self.merge_syms(k, s),
+                            }
+                        }
+                    }
+                }
+                self.sym[v] = merged.unwrap_or_else(|| self.fresh());
+            }
+            _ => self.sym[v] = self.fresh(),
+        }
+    }
+
+    fn join_from(&mut self, b1: &Self, b2: &Self) {
+        let n = self.sym.len();
+        self.next_sym = self.next_sym.max(b1.next_sym).max(b2.next_sym);
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        let mut union = |a: usize, b: usize| {
+            let ra = find(&mut parent, a);
+            let rb = find(&mut parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
         };
-        for w in vec_params.windows(2) {
-            uf.union(w[0].0 as usize, w[1].0 as usize);
+        for branch in [&b1.sym, &b2.sym] {
+            let mut rep: HashMap<usize, usize> = HashMap::new();
+            for (i, &s) in branch.iter().enumerate() {
+                match rep.get(&s) {
+                    Some(&first) => union(first, i),
+                    None => {
+                        rep.insert(s, i);
+                    }
+                }
+            }
         }
-        uf.scan(stmts);
-        uf
+        let mut map = HashMap::new();
+        for i in 0..n {
+            let r = find(&mut parent, i);
+            let id = match map.get(&r) {
+                Some(&id) => id,
+                None => {
+                    let id = self.fresh();
+                    map.insert(r, id);
+                    id
+                }
+            };
+            self.sym[i] = id;
+        }
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
-    }
-
-    fn scan(&mut self, stmts: &[TypedStmt]) {
+    fn merge_all_assigns(&mut self, stmts: &[TypedStmt]) {
         for s in stmts {
             match s {
                 TypedStmt::Let { var, value } | TypedStmt::Assign { var, value }
                     if value.ty.is_vec() =>
                 {
+                    let v = var.0 as usize;
                     match &value.kind {
-                        TypedExprKind::Var(src) => self.union(var.0 as usize, src.0 as usize),
+                        TypedExprKind::Var(src) => {
+                            let a = self.sym[v];
+                            let b = self.sym[src.0 as usize];
+                            self.merge_syms(a, b);
+                        }
                         TypedExprKind::Call { args, .. } => {
-                            for a in args {
-                                if a.ty.is_vec() {
-                                    if let TypedExprKind::Var(av) = a.kind {
-                                        self.union(var.0 as usize, av.0 as usize);
+                            let a = self.sym[v];
+                            for arg in args {
+                                if arg.ty.is_vec() {
+                                    if let TypedExprKind::Var(av) = arg.kind {
+                                        let b = self.sym[av.0 as usize];
+                                        self.merge_syms(a, b);
                                     }
                                 }
                             }
@@ -1189,19 +1358,110 @@ impl AliasSet {
                         _ => {}
                     }
                 }
-                TypedStmt::For { body, .. } | TypedStmt::While { body, .. } => self.scan(body),
+                TypedStmt::For { body, .. } | TypedStmt::While { body, .. } => {
+                    self.merge_all_assigns(body);
+                }
                 TypedStmt::If {
                     then_body,
                     else_body,
                     ..
                 } => {
-                    self.scan(then_body);
-                    self.scan(else_body);
+                    self.merge_all_assigns(then_body);
+                    self.merge_all_assigns(else_body);
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn collect_vec_mods(
+    stmts: &[TypedStmt],
+    vars: &[VarInfo],
+    in_cond: bool,
+    lets: &mut HashSet<VarId>,
+    mods: &mut Vec<VarId>,
+    has_cond_mod: &mut bool,
+) {
+    for s in stmts {
+        match s {
+            TypedStmt::Let { var, value } if value.ty.is_vec() || vars[var.0 as usize].ty.is_vec() => {
+                lets.insert(*var);
+                if in_cond {
+                    *has_cond_mod = true;
+                } else if !mods.contains(var) {
+                    mods.push(*var);
+                }
+            }
+            TypedStmt::Assign { var, value } if value.ty.is_vec() || vars[var.0 as usize].ty.is_vec() => {
+                if in_cond {
+                    *has_cond_mod = true;
+                } else if !mods.contains(var) {
+                    mods.push(*var);
+                }
+            }
+            TypedStmt::For { body, .. } | TypedStmt::While { body, .. } => {
+                collect_vec_mods(body, vars, true, lets, mods, has_cond_mod);
+            }
+            TypedStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_vec_mods(then_body, vars, true, lets, mods, has_cond_mod);
+                collect_vec_mods(else_body, vars, true, lets, mods, has_cond_mod);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prepare_loop_alias_env(stmts: &[TypedStmt], vars: &[VarInfo], env: &mut AliasEnv) -> AliasEnv {
+    let mut lets = HashSet::new();
+    let mut mods = Vec::new();
+    let mut has_cond_mod = false;
+    collect_vec_mods(stmts, vars, false, &mut lets, &mut mods, &mut has_cond_mod);
+    if !has_cond_mod && mods.is_empty() && lets.is_empty() {
+        return env.clone();
+    }
+    let outer_mods: Vec<VarId> = mods.iter().copied().filter(|v| !lets.contains(v)).collect();
+    if outer_mods.is_empty() && !has_cond_mod {
+        return env.clone();
+    }
+    if !has_cond_mod {
+        // Check if outer vec mutations preserve disjointness (e.g. double-buffer pointer swap).
+        let start_fresh = env.next_sym;
+        let mut sim = env.clone();
+        for s in stmts {
+            if let TypedStmt::Let { var, value } | TypedStmt::Assign { var, value } = s {
+                sim.step_assign(*var, value);
+            }
+        }
+        let m_set: HashSet<usize> = outer_mods.iter().map(|v| v.0 as usize).collect();
+        let m_in_syms: HashSet<usize> = outer_mods.iter().map(|v| env.sym[v.0 as usize]).collect();
+        let in_disjoint_from_unmod = vars.iter().all(|vi| {
+            !vi.ty.is_vec()
+                || m_set.contains(&(vi.id.0 as usize))
+                || lets.contains(&vi.id)
+                || !m_in_syms.contains(&env.sym[vi.id.0 as usize])
+        });
+        let in_pairwise_distinct = m_in_syms.len() == outer_mods.len();
+        let mut out_syms = HashSet::new();
+        let out_closed_and_distinct = outer_mods.iter().all(|v| {
+            let s = sim.sym[v.0 as usize];
+            out_syms.insert(s) && (s >= start_fresh || m_in_syms.contains(&s))
+        });
+        if in_disjoint_from_unmod && in_pairwise_distinct && out_closed_and_distinct {
+            // Bijection/fresh invariant holds: inner body starts with `env`, post-loop outer_mods stay distinct.
+            let body_env = env.clone();
+            for v in outer_mods {
+                env.sym[v.0 as usize] = env.fresh();
+            }
+            return body_env;
+        }
+    }
+    env.merge_all_assigns(stmts);
+    env.clone()
 }
 
 // --- Constant folding & algebraic identities ---
@@ -1267,61 +1527,80 @@ fn fold_stmts(stmts: Vec<TypedStmt>) -> Vec<TypedStmt> {
             TypedStmt::Print(e) => out.push(TypedStmt::Print(fold_expr(e))),
             TypedStmt::Expr(e) => out.push(TypedStmt::Expr(fold_expr(e))),
             TypedStmt::VecLoop(p) => out.push(TypedStmt::VecLoop(p)),
+            TypedStmt::Break => out.push(TypedStmt::Break),
+            TypedStmt::Continue => out.push(TypedStmt::Continue),
         }
     }
     out
 }
 
-fn vectorize_stmts(stmts: Vec<TypedStmt>, vars: &[VarInfo], aliases: &AliasSet) -> Vec<TypedStmt> {
-    // Immutable alias snapshot queries (construct lightweight union find copy or mutably query).
-    let mut aliases_mut = AliasSet {
-        parent: aliases.parent.clone(),
-    };
-    vectorize_stmts_inner(stmts, vars, &mut aliases_mut)
-}
-
-fn vectorize_stmts_inner(
+fn vectorize_stmts_env(
     stmts: Vec<TypedStmt>,
     vars: &[VarInfo],
-    aliases: &mut AliasSet,
+    outer_uses: &HashMap<VarId, usize>,
+    env: &mut AliasEnv,
 ) -> Vec<TypedStmt> {
-    stmts
-        .into_iter()
-        .map(|stmt| match stmt {
+    let mut out: Vec<TypedStmt> = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            TypedStmt::Let { var, value } => {
+                env.step_assign(var, &value);
+                out.push(TypedStmt::Let { var, value });
+            }
+            TypedStmt::Assign { var, value } => {
+                env.step_assign(var, &value);
+                out.push(TypedStmt::Assign { var, value });
+            }
             TypedStmt::For {
                 var,
                 start,
                 end,
                 body,
             } => {
-                let body = vectorize_stmts_inner(body, vars, aliases);
-                if let Some(plan) = try_vectorize(var, &start, &end, &body, vars, aliases) {
-                    TypedStmt::VecLoop(plan)
+                let mut body_env = prepare_loop_alias_env(&body, vars, env);
+                let body = vectorize_stmts_env(body, vars, outer_uses, &mut body_env);
+                if let Some(plan) = try_vectorize(var, &start, &end, &body, vars, outer_uses, &body_env.sym) {
+                    if let Some(TypedStmt::VecLoop(prev)) = out.last() {
+                        if let Some(fused) = fuse_vecloop_pair(prev.clone(), plan.clone(), &env.sym) {
+                            *out.last_mut().unwrap() = TypedStmt::VecLoop(fused);
+                            continue;
+                        }
+                    }
+                    out.push(TypedStmt::VecLoop(plan));
                 } else {
-                    TypedStmt::For {
+                    out.push(TypedStmt::For {
                         var,
                         start,
                         end,
                         body,
-                    }
+                    });
                 }
             }
-            TypedStmt::While { cond, body } => TypedStmt::While {
-                cond,
-                body: vectorize_stmts_inner(body, vars, aliases),
-            },
+            TypedStmt::While { cond, body } => {
+                let mut body_env = prepare_loop_alias_env(&body, vars, env);
+                let body = vectorize_stmts_env(body, vars, outer_uses, &mut body_env);
+                out.push(TypedStmt::While { cond, body });
+            }
             TypedStmt::If {
                 cond,
                 then_body,
                 else_body,
-            } => TypedStmt::If {
-                cond,
-                then_body: vectorize_stmts_inner(then_body, vars, aliases),
-                else_body: vectorize_stmts_inner(else_body, vars, aliases),
-            },
-            other => other,
-        })
-        .collect()
+            } => {
+                let mut then_env = env.clone();
+                let mut else_env = env.clone();
+                let then_body = vectorize_stmts_env(then_body, vars, outer_uses, &mut then_env);
+                let else_body = vectorize_stmts_env(else_body, vars, outer_uses, &mut else_env);
+                env.join_from(&then_env, &else_env);
+                out.push(TypedStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn contract_stmts(stmts: Vec<TypedStmt>) -> Vec<TypedStmt> {
@@ -1380,10 +1659,13 @@ fn contract_stmt(stmt: TypedStmt) -> TypedStmt {
         TypedStmt::Print(e) => TypedStmt::Print(mul2_to_add_expr(contract_expr(e))),
         TypedStmt::Expr(e) => TypedStmt::Expr(mul2_to_add_expr(contract_expr(e))),
         TypedStmt::VecLoop(p) => TypedStmt::VecLoop(opt_plan(p)),
+        TypedStmt::Break => TypedStmt::Break,
+        TypedStmt::Continue => TypedStmt::Continue,
     }
 }
 
 fn opt_plan(mut plan: VecPlan) -> VecPlan {
+    plan = cleanup_and_inline_single_temps(plan);
     plan.start = mul2_to_add_expr(contract_expr(plan.start));
     plan.end = mul2_to_add_expr(contract_expr(plan.end));
     for acc in &mut plan.accesses {
@@ -1394,11 +1676,29 @@ fn opt_plan(mut plan: VecPlan) -> VecPlan {
         .into_iter()
         .map(|s| mul2_to_add_expr(contract_expr(s)))
         .collect();
+    plan.temps = plan
+        .temps
+        .into_iter()
+        .map(|t| mul2_to_add_vec(contract_vec_expr(t)))
+        .collect();
     plan.kind = match plan.kind {
-        VecLoopKind::Elementwise { expr } => VecLoopKind::Elementwise {
-            expr: mul2_to_add_vec(contract_vec_expr(expr)),
+        VecLoopKind::Elementwise { stores } => VecLoopKind::Elementwise {
+            stores: stores
+                .into_iter()
+                .map(|mut st| {
+                    st.expr = mul2_to_add_vec(contract_vec_expr(st.expr));
+                    st
+                })
+                .collect(),
         },
-        VecLoopKind::ReduceSum { acc, term } => VecLoopKind::ReduceSum {
+        VecLoopKind::ReduceSum { stores, acc, term } => VecLoopKind::ReduceSum {
+            stores: stores
+                .into_iter()
+                .map(|mut st| {
+                    st.expr = mul2_to_add_vec(contract_vec_expr(st.expr));
+                    st
+                })
+                .collect(),
             acc,
             term: mul2_to_add_vec(contract_vec_expr(term)),
         },
@@ -1435,6 +1735,9 @@ fn is_pure_no_trap(e: &TypedExpr) -> bool {
                     | Builtin::Cos
                     | Builtin::Exp
                     | Builtin::Log
+                    | Builtin::Pow
+                    | Builtin::Tanh
+                    | Builtin::Floor
                     | Builtin::Fma
             ) && args.iter().all(is_pure_no_trap))
                 || (*op == Builtin::Len
@@ -1453,25 +1756,38 @@ fn is_cheap_pure(e: &TypedExpr) -> bool {
 fn fold_expr(expr: TypedExpr) -> TypedExpr {
     let ty = expr.ty;
     let kind = match expr.kind {
-        TypedExprKind::Unary {
-            op: UnOp::Neg,
-            expr: inner,
-        } => {
+        TypedExprKind::Unary { op, expr: inner } => {
             let inner = fold_expr(*inner);
-            match inner.kind {
-                TypedExprKind::Num(c) => TypedExprKind::Num(-c),
-                TypedExprKind::Unary {
-                    op: UnOp::Neg,
-                    expr: x,
-                } => return *x,
+            match (op, &inner.kind) {
+                (UnOp::Neg, TypedExprKind::Num(c)) => return num_expr(-c),
+                (UnOp::Neg, TypedExprKind::Unary { op: UnOp::Neg, expr: x }) => {
+                    return (**x).clone()
+                }
+                // Never simplify `!!x -> x`: boolean normalization must preserve `0.0`/`1.0`.
+                (UnOp::Not, TypedExprKind::Num(c)) => {
+                    return num_expr(if *c == 0.0 || c.is_nan() { 1.0 } else { 0.0 });
+                }
                 _ => TypedExprKind::Unary {
-                    op: UnOp::Neg,
+                    op,
                     expr: Box::new(inner),
                 },
             }
         }
         TypedExprKind::Binary { op, lhs, rhs } => {
             let lhs = fold_expr(*lhs);
+            if op == BinOp::And {
+                if let TypedExprKind::Num(a) = lhs.kind {
+                    if a == 0.0 || a.is_nan() {
+                        return num_expr(0.0);
+                    }
+                }
+            } else if op == BinOp::Or {
+                if let TypedExprKind::Num(a) = lhs.kind {
+                    if a != 0.0 && !a.is_nan() {
+                        return num_expr(1.0);
+                    }
+                }
+            }
             let rhs = fold_expr(*rhs);
             if lhs.ty == Type::Str || rhs.ty == Type::Str {
                 return TypedExpr {
@@ -1489,12 +1805,27 @@ fn fold_expr(expr: TypedExpr) -> TypedExpr {
                     BinOp::Sub => a - b,
                     BinOp::Mul => a * b,
                     BinOp::Div => a / b,
+                    BinOp::Mod => a % b,
                     BinOp::Eq => if a == b { 1.0 } else { 0.0 },
                     BinOp::Ne => if a != b { 1.0 } else { 0.0 },
                     BinOp::Lt => if a < b { 1.0 } else { 0.0 },
                     BinOp::Le => if a <= b { 1.0 } else { 0.0 },
                     BinOp::Gt => if a > b { 1.0 } else { 0.0 },
                     BinOp::Ge => if a >= b { 1.0 } else { 0.0 },
+                    BinOp::And => {
+                        if *a != 0.0 && !a.is_nan() && *b != 0.0 && !b.is_nan() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    BinOp::Or => {
+                        if (*a != 0.0 && !a.is_nan()) || (*b != 0.0 && !b.is_nan()) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
                 };
                 return num_expr(res);
             }
@@ -1591,6 +1922,35 @@ fn fold_expr(expr: TypedExpr) -> TypedExpr {
                 Builtin::Log if args.len() == 1 => {
                     if let TypedExprKind::Num(c) = args[0].kind {
                         return num_expr(c.ln());
+                    }
+                }
+                Builtin::Pow if args.len() == 2 => {
+                    if let (TypedExprKind::Num(a), TypedExprKind::Num(b)) =
+                        (&args[0].kind, &args[1].kind)
+                    {
+                        return num_expr(a.powf(*b));
+                    }
+                    if matches!(args[1].kind, TypedExprKind::Num(b) if b == 2.0)
+                        && is_cheap_pure(&args[0])
+                    {
+                        return TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op: BinOp::Mul,
+                                lhs: Box::new(args[0].clone()),
+                                rhs: Box::new(args[0].clone()),
+                            },
+                            ty,
+                        };
+                    }
+                }
+                Builtin::Tanh if args.len() == 1 => {
+                    if let TypedExprKind::Num(c) = args[0].kind {
+                        return num_expr(c.tanh());
+                    }
+                }
+                Builtin::Floor if args.len() == 1 => {
+                    if let TypedExprKind::Num(c) = args[0].kind {
+                        return num_expr(c.floor());
                     }
                 }
                 Builtin::Min if args.len() == 2 => {
@@ -1920,7 +2280,7 @@ fn mul2_to_add_vec(expr: VecExpr) -> VecExpr {
             let is_leaf = |e: &VecExpr| {
                 matches!(
                     e,
-                    VecExpr::Const(_) | VecExpr::VecElem(_) | VecExpr::Scalar(_)
+                    VecExpr::Const(_) | VecExpr::VecElem(_) | VecExpr::Scalar(_) | VecExpr::Temp(_)
                 )
             };
             if matches!(rhs, VecExpr::Const(c) if c == 2.0) && is_leaf(&lhs) {
@@ -2007,6 +2367,9 @@ fn is_valid_scalar(e: &TypedExpr, loop_var: VarId, forbidden_var: Option<VarId>)
             | Builtin::Cos
             | Builtin::Exp
             | Builtin::Log
+            | Builtin::Pow
+            | Builtin::Tanh
+            | Builtin::Floor
             | Builtin::Fma => args
                 .iter()
                 .all(|a| is_valid_scalar(a, loop_var, forbidden_var)),
@@ -2130,11 +2493,33 @@ fn match_offset_index(
     }
 }
 
+fn mentions_any(e: &TypedExpr, set: &HashSet<VarId>) -> bool {
+    set.iter().any(|&v| mentions_var(e, v))
+}
+
+fn stmt_mentions_var(s: &TypedStmt, target: VarId) -> bool {
+    match s {
+        TypedStmt::Let { var, value } | TypedStmt::Assign { var, value } => {
+            *var == target || mentions_var(value, target)
+        }
+        TypedStmt::IndexAssign { vec, index, value } => {
+            *vec == target || mentions_var(index, target) || mentions_var(value, target)
+        }
+        _ => count_var_in_stmts(std::slice::from_ref(s), target) > 0,
+    }
+}
+
 struct PlanBuilder {
     loop_var: VarId,
-    forbidden_var: Option<VarId>,
+    forbidden: HashSet<VarId>,
+    temp_map: HashMap<VarId, usize>,
+    temps: Vec<VecExpr>,
     accesses: Vec<VecAccess>,
     scalars: Vec<TypedExpr>,
+    store_fwd: HashMap<usize, usize>,
+    stores: Vec<VecStore>,
+    writes: Vec<(VarId, Option<TypedExpr>, usize)>,
+    reads: Vec<(VarId, Option<TypedExpr>, usize)>,
 }
 
 impl PlanBuilder {
@@ -2160,40 +2545,61 @@ impl PlanBuilder {
         }
     }
 
-    fn lower(&mut self, e: &TypedExpr) -> Option<VecExpr> {
+    fn lower(&mut self, e: &TypedExpr, stmt_idx: usize) -> Option<VecExpr> {
         if e.ty != Type::Num {
             return None;
         }
         if let TypedExprKind::Num(c) = e.kind {
             return Some(VecExpr::Const(c));
         }
+        if let TypedExprKind::Var(id) = e.kind {
+            if let Some(&tid) = self.temp_map.get(&id) {
+                return Some(VecExpr::Temp(tid));
+            }
+            if id == self.loop_var || self.forbidden.contains(&id) {
+                return None;
+            }
+        }
         if let TypedExprKind::Index { target, index } = &e.kind {
             if let TypedExprKind::Var(vec_id) = target.kind {
-                if let Some(base) = match_offset_index(index, self.loop_var, self.forbidden_var) {
-                    return Some(VecExpr::VecElem(self.intern_access(vec_id, base)));
+                if let Some(base) = match_offset_index(index, self.loop_var, None) {
+                    if let Some(b) = &base {
+                        if mentions_any(b, &self.forbidden) {
+                            return None;
+                        }
+                    }
+                    let acc_idx = self.intern_access(vec_id, base.clone());
+                    self.reads.push((vec_id, base, stmt_idx));
+                    if let Some(&tid) = self.store_fwd.get(&acc_idx) {
+                        return Some(VecExpr::Temp(tid));
+                    }
+                    return Some(VecExpr::VecElem(acc_idx));
                 }
             }
             return None;
         }
-        if !mentions_var(e, self.loop_var) {
-            if is_valid_scalar(e, self.loop_var, self.forbidden_var) {
+        if !mentions_var(e, self.loop_var) && !mentions_any(e, &self.forbidden) {
+            if is_valid_scalar(e, self.loop_var, None) {
                 return Some(VecExpr::Scalar(self.intern_scalar(e)));
             }
             return None;
         }
         match &e.kind {
-            TypedExprKind::Unary { op, expr } => Some(VecExpr::Unary {
-                op: *op,
-                expr: Box::new(self.lower(expr)?),
+            TypedExprKind::Unary { op: UnOp::Neg, expr } => Some(VecExpr::Unary {
+                op: UnOp::Neg,
+                expr: Box::new(self.lower(expr, stmt_idx)?),
             }),
             TypedExprKind::Binary { op, lhs, rhs } => {
-                if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                if !matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                ) {
                     return None;
                 }
                 Some(VecExpr::Binary {
                     op: *op,
-                    lhs: Box::new(self.lower(lhs)?),
-                    rhs: Box::new(self.lower(rhs)?),
+                    lhs: Box::new(self.lower(lhs, stmt_idx)?),
+                    rhs: Box::new(self.lower(rhs, stmt_idx)?),
                 })
             }
             TypedExprKind::Builtin { op, args } => {
@@ -2206,11 +2612,14 @@ impl PlanBuilder {
                     Builtin::Cos if args.len() == 1 => VecBuiltin::Cos,
                     Builtin::Exp if args.len() == 1 => VecBuiltin::Exp,
                     Builtin::Log if args.len() == 1 => VecBuiltin::Log,
+                    Builtin::Pow if args.len() == 2 => VecBuiltin::Pow,
+                    Builtin::Tanh if args.len() == 1 => VecBuiltin::Tanh,
+                    Builtin::Floor if args.len() == 1 => VecBuiltin::Floor,
                     _ => return None,
                 };
                 let mut vargs = Vec::with_capacity(args.len());
                 for a in args {
-                    vargs.push(self.lower(a)?);
+                    vargs.push(self.lower(a, stmt_idx)?);
                 }
                 Some(VecExpr::Builtin {
                     op: vop,
@@ -2219,9 +2628,9 @@ impl PlanBuilder {
             }
             TypedExprKind::Fma { op, a, b, c } => Some(VecExpr::Fma {
                 op: *op,
-                a: Box::new(self.lower(a)?),
-                b: Box::new(self.lower(b)?),
-                c: Box::new(self.lower(c)?),
+                a: Box::new(self.lower(a, stmt_idx)?),
+                b: Box::new(self.lower(b, stmt_idx)?),
+                c: Box::new(self.lower(c, stmt_idx)?),
             }),
             _ => None,
         }
@@ -2316,111 +2725,575 @@ fn peel_reduce_sum(expr: &TypedExpr, acc: VarId) -> Option<TypedExpr> {
     }
 }
 
+fn count_temp_in_vec_expr(e: &VecExpr, target: usize) -> usize {
+    match e {
+        VecExpr::Temp(id) => usize::from(*id == target),
+        VecExpr::Unary { expr, .. } => count_temp_in_vec_expr(expr, target),
+        VecExpr::Binary { lhs, rhs, .. } => {
+            count_temp_in_vec_expr(lhs, target) + count_temp_in_vec_expr(rhs, target)
+        }
+        VecExpr::Builtin { args, .. } => args.iter().map(|a| count_temp_in_vec_expr(a, target)).sum(),
+        VecExpr::Fma { a, b, c, .. } => {
+            count_temp_in_vec_expr(a, target)
+                + count_temp_in_vec_expr(b, target)
+                + count_temp_in_vec_expr(c, target)
+        }
+        VecExpr::Const(_) | VecExpr::VecElem(_) | VecExpr::Scalar(_) => 0,
+    }
+}
+
+fn subst_temp_in_vec_expr(e: VecExpr, target: usize, rep: &VecExpr) -> VecExpr {
+    match e {
+        VecExpr::Temp(id) if id == target => rep.clone(),
+        VecExpr::Unary { op, expr } => VecExpr::Unary {
+            op,
+            expr: Box::new(subst_temp_in_vec_expr(*expr, target, rep)),
+        },
+        VecExpr::Binary { op, lhs, rhs } => VecExpr::Binary {
+            op,
+            lhs: Box::new(subst_temp_in_vec_expr(*lhs, target, rep)),
+            rhs: Box::new(subst_temp_in_vec_expr(*rhs, target, rep)),
+        },
+        VecExpr::Builtin { op, args } => VecExpr::Builtin {
+            op,
+            args: args
+                .into_iter()
+                .map(|a| subst_temp_in_vec_expr(a, target, rep))
+                .collect(),
+        },
+        VecExpr::Fma { op, a, b, c } => VecExpr::Fma {
+            op,
+            a: Box::new(subst_temp_in_vec_expr(*a, target, rep)),
+            b: Box::new(subst_temp_in_vec_expr(*b, target, rep)),
+            c: Box::new(subst_temp_in_vec_expr(*c, target, rep)),
+        },
+        other => other,
+    }
+}
+
+fn remap_temp_in_vec_expr(e: VecExpr, map: &[Option<usize>]) -> VecExpr {
+    match e {
+        VecExpr::Temp(id) => VecExpr::Temp(map[id].expect("live temp must remap")),
+        VecExpr::Unary { op, expr } => VecExpr::Unary {
+            op,
+            expr: Box::new(remap_temp_in_vec_expr(*expr, map)),
+        },
+        VecExpr::Binary { op, lhs, rhs } => VecExpr::Binary {
+            op,
+            lhs: Box::new(remap_temp_in_vec_expr(*lhs, map)),
+            rhs: Box::new(remap_temp_in_vec_expr(*rhs, map)),
+        },
+        VecExpr::Builtin { op, args } => VecExpr::Builtin {
+            op,
+            args: args
+                .into_iter()
+                .map(|a| remap_temp_in_vec_expr(a, map))
+                .collect(),
+        },
+        VecExpr::Fma { op, a, b, c } => VecExpr::Fma {
+            op,
+            a: Box::new(remap_temp_in_vec_expr(*a, map)),
+            b: Box::new(remap_temp_in_vec_expr(*b, map)),
+            c: Box::new(remap_temp_in_vec_expr(*c, map)),
+        },
+        other => other,
+    }
+}
+
+fn cleanup_and_inline_single_temps(mut plan: VecPlan) -> VecPlan {
+    let n = plan.temps.len();
+    if n == 0 {
+        return plan;
+    }
+    let mut alive = vec![true; n];
+    for k in (0..n).rev() {
+        let mut uses = 0usize;
+        for j in (k + 1)..n {
+            if alive[j] {
+                uses += count_temp_in_vec_expr(&plan.temps[j], k);
+            }
+        }
+        match &plan.kind {
+            VecLoopKind::Elementwise { stores } => {
+                for st in stores {
+                    uses += count_temp_in_vec_expr(&st.expr, k);
+                }
+            }
+            VecLoopKind::ReduceSum { stores, term, .. } => {
+                for st in stores {
+                    uses += count_temp_in_vec_expr(&st.expr, k);
+                }
+                uses += count_temp_in_vec_expr(term, k);
+            }
+        }
+        if uses == 0 {
+            alive[k] = false;
+        } else if uses == 1 {
+            alive[k] = false;
+            let rep = plan.temps[k].clone();
+            for j in (k + 1)..n {
+                if alive[j] {
+                    let t = std::mem::replace(&mut plan.temps[j], VecExpr::Const(0.0));
+                    plan.temps[j] = subst_temp_in_vec_expr(t, k, &rep);
+                }
+            }
+            match &mut plan.kind {
+                VecLoopKind::Elementwise { stores } => {
+                    for st in stores {
+                        let e = std::mem::replace(&mut st.expr, VecExpr::Const(0.0));
+                        st.expr = subst_temp_in_vec_expr(e, k, &rep);
+                    }
+                }
+                VecLoopKind::ReduceSum { stores, term, .. } => {
+                    for st in stores {
+                        let e = std::mem::replace(&mut st.expr, VecExpr::Const(0.0));
+                        st.expr = subst_temp_in_vec_expr(e, k, &rep);
+                    }
+                    let t = std::mem::replace(term, VecExpr::Const(0.0));
+                    *term = subst_temp_in_vec_expr(t, k, &rep);
+                }
+            }
+        }
+    }
+
+    let mut map = vec![None; n];
+    let mut new_temps = Vec::new();
+    for (old, t) in plan.temps.into_iter().enumerate() {
+        if alive[old] {
+            let nt = remap_temp_in_vec_expr(t, &map);
+            map[old] = Some(new_temps.len());
+            new_temps.push(nt);
+        }
+    }
+    plan.temps = new_temps;
+    match &mut plan.kind {
+        VecLoopKind::Elementwise { stores } => {
+            for st in stores {
+                let e = std::mem::replace(&mut st.expr, VecExpr::Const(0.0));
+                st.expr = remap_temp_in_vec_expr(e, &map);
+            }
+        }
+        VecLoopKind::ReduceSum { stores, term, .. } => {
+            for st in stores {
+                let e = std::mem::replace(&mut st.expr, VecExpr::Const(0.0));
+                st.expr = remap_temp_in_vec_expr(e, &map);
+            }
+            let t = std::mem::replace(term, VecExpr::Const(0.0));
+            *term = remap_temp_in_vec_expr(t, &map);
+        }
+    }
+    plan
+}
+
 fn try_vectorize(
     loop_var: VarId,
     start: &TypedExpr,
     end: &TypedExpr,
     body: &[TypedStmt],
     vars: &[VarInfo],
-    aliases: &mut AliasSet,
+    outer_uses: &HashMap<VarId, usize>,
+    sym: &[usize],
 ) -> Option<VecPlan> {
-    if body.len() != 1 {
+    if body.is_empty() {
         return None;
     }
-    match &body[0] {
-        TypedStmt::IndexAssign {
-            vec: dst,
-            index,
-            value,
-        } => {
-            let dst_base = match_offset_index(index, loop_var, None)?;
-            if !is_valid_scalar(start, loop_var, None) || !is_valid_scalar(end, loop_var, None) {
-                return None;
-            }
-            let mut b = PlanBuilder {
-                loop_var,
-                forbidden_var: None,
-                accesses: vec![VecAccess {
-                    vec: *dst,
-                    base: dst_base,
-                }],
-                scalars: Vec::new(),
-            };
-            let expr = b.lower(value)?;
-
-            // Precision guard: require uniform Vec or Vec32 across all accesses.
-            let dst_ty = vars.get(dst.0 as usize)?.ty;
-            if !dst_ty.is_vec() {
-                return None;
-            }
-            for acc in &b.accesses[1..] {
-                if vars.get(acc.vec.0 as usize)?.ty != dst_ty {
-                    return None;
-                }
-            }
-
-            // Alias guard: reject if dst or any alias of dst is read with a different/unproven base.
-            let dst_class = aliases.find(dst.0 as usize);
-            for acc in &b.accesses[1..] {
-                if aliases.find(acc.vec.0 as usize) == dst_class
-                    && !opt_expr_eq(&acc.base, &b.accesses[0].base)
-                {
-                    return None;
-                }
-            }
-
-            Some(VecPlan {
-                start: start.clone(),
-                end: end.clone(),
-                accesses: b.accesses,
-                scalars: b.scalars,
-                kind: VecLoopKind::Elementwise { expr },
-                is_f32: dst_ty == Type::Vec32,
-            })
+    for s in body {
+        if !matches!(
+            s,
+            TypedStmt::Let { .. } | TypedStmt::Assign { .. } | TypedStmt::IndexAssign { .. }
+        ) {
+            return None;
         }
-        TypedStmt::Assign { var: acc, value } => {
-            let acc_info = vars.get(acc.0 as usize)?;
-            if *acc == loop_var || acc_info.ty != Type::Num || acc_info.is_loop_var {
-                return None;
-            }
-            if !is_valid_scalar(start, loop_var, Some(*acc))
-                || !is_valid_scalar(end, loop_var, Some(*acc))
-            {
-                return None;
-            }
-            let term_ir = peel_reduce_sum(value, *acc)?;
-            let mut b = PlanBuilder {
-                loop_var,
-                forbidden_var: Some(*acc),
-                accesses: Vec::new(),
-                scalars: Vec::new(),
-            };
-            let term = b.lower(&term_ir)?;
-            let is_f32 = if let Some(first) = b.accesses.first() {
-                let first_ty = vars.get(first.vec.0 as usize)?.ty;
-                if !first_ty.is_vec() {
-                    return None;
+    }
+    if !is_valid_scalar(start, loop_var, None) || !is_valid_scalar(end, loop_var, None) {
+        return None;
+    }
+
+    // Identify optional single ReduceSum accumulator (must not appear in any other stmt).
+    let mut reduce: Option<(usize, VarId, TypedExpr)> = None;
+    for (idx, s) in body.iter().enumerate() {
+        if let TypedStmt::Assign { var, value } = s {
+            if let Some(term_ir) = peel_reduce_sum(value, *var) {
+                let vi = vars.get(var.0 as usize)?;
+                let isolated = *var != loop_var
+                    && vi.ty == Type::Num
+                    && !vi.is_loop_var
+                    && !mentions_var(start, *var)
+                    && !mentions_var(end, *var)
+                    && body
+                        .iter()
+                        .enumerate()
+                        .all(|(j, other)| j == idx || !stmt_mentions_var(other, *var));
+                if isolated {
+                    if reduce.is_some() {
+                        return None;
+                    }
+                    reduce = Some((idx, *var, term_ir));
                 }
-                for acc in &b.accesses[1..] {
-                    if vars.get(acc.vec.0 as usize)?.ty != first_ty {
+            }
+        }
+    }
+
+    let mut written_scalars = HashSet::new();
+    for (idx, s) in body.iter().enumerate() {
+        if let TypedStmt::Let { var, .. } | TypedStmt::Assign { var, .. } = s {
+            if reduce.as_ref().is_some_and(|r| r.0 == idx) {
+                continue;
+            }
+            let vi = vars.get(var.0 as usize)?;
+            if *var == loop_var || vi.ty != Type::Num || vi.is_loop_var {
+                return None;
+            }
+            if mentions_var(start, *var) || mentions_var(end, *var) {
+                return None;
+            }
+            let in_this_for = count_var_in_expr(start, *var)
+                + count_var_in_expr(end, *var)
+                + count_var_in_stmts(body, *var);
+            let total_in_fn = outer_uses.get(var).copied().unwrap_or(0);
+            if total_in_fn != in_this_for {
+                return None;
+            }
+            written_scalars.insert(*var);
+        }
+    }
+
+    let mut forbidden = written_scalars;
+    if let Some((_, acc, _)) = &reduce {
+        forbidden.insert(*acc);
+    }
+
+    let mut b = PlanBuilder {
+        loop_var,
+        forbidden,
+        temp_map: HashMap::new(),
+        temps: Vec::new(),
+        accesses: Vec::new(),
+        scalars: Vec::new(),
+        store_fwd: HashMap::new(),
+        stores: Vec::new(),
+        writes: Vec::new(),
+        reads: Vec::new(),
+    };
+
+    let mut reduce_term: Option<VecExpr> = None;
+    for (stmt_idx, stmt) in body.iter().enumerate() {
+        if let Some((r_idx, _, ref term_ir)) = reduce {
+            if stmt_idx == r_idx {
+                reduce_term = Some(b.lower(term_ir, stmt_idx)?);
+                continue;
+            }
+        }
+        match stmt {
+            TypedStmt::Let { var, value } | TypedStmt::Assign { var, value } => {
+                let ve = b.lower(value, stmt_idx)?;
+                let tid = b.temps.len();
+                b.temps.push(ve);
+                b.temp_map.insert(*var, tid);
+            }
+            TypedStmt::IndexAssign { vec, index, value } => {
+                let dst_base = match_offset_index(index, loop_var, None)?;
+                if let Some(base) = &dst_base {
+                    if mentions_any(base, &b.forbidden) {
                         return None;
                     }
                 }
-                first_ty == Type::Vec32
-            } else {
-                false
-            };
-            Some(VecPlan {
-                start: start.clone(),
-                end: end.clone(),
-                accesses: b.accesses,
-                scalars: b.scalars,
-                kind: VecLoopKind::ReduceSum { acc: *acc, term },
-                is_f32,
-            })
+                let rhs = b.lower(value, stmt_idx)?;
+                let acc_idx = b.intern_access(*vec, dst_base.clone());
+                b.writes.push((*vec, dst_base, stmt_idx));
+                let tid = match rhs {
+                    VecExpr::Temp(id) => id,
+                    other => {
+                        let id = b.temps.len();
+                        b.temps.push(other);
+                        id
+                    }
+                };
+                b.store_fwd.insert(acc_idx, tid);
+                if let Some(prev_st) = b.stores.iter_mut().find(|st| st.access == acc_idx) {
+                    prev_st.expr = VecExpr::Temp(tid);
+                } else {
+                    b.stores.push(VecStore {
+                        access: acc_idx,
+                        expr: VecExpr::Temp(tid),
+                    });
+                }
+            }
+            _ => return None,
         }
-        _ => None,
     }
+
+    // Require uniform Vec vs Vec32 precision across all vector accesses.
+    let is_f32 = if let Some(first) = b.accesses.first() {
+        let first_ty = vars.get(first.vec.0 as usize)?.ty;
+        if !first_ty.is_vec() {
+            return None;
+        }
+        for acc in &b.accesses[1..] {
+            if vars.get(acc.vec.0 as usize)?.ty != first_ty {
+                return None;
+            }
+        }
+        first_ty == Type::Vec32
+    } else {
+        false
+    };
+
+    // Alias checks for all writes against reads & writes.
+    for (w_vec, w_base, w_stmt) in &b.writes {
+        let ws = sym[w_vec.0 as usize];
+        for (r_vec, r_base, r_stmt) in &b.reads {
+            if sym[r_vec.0 as usize] == ws {
+                if !opt_expr_eq(w_base, r_base) {
+                    return None;
+                }
+                if r_vec != w_vec && r_stmt > w_stmt {
+                    return None;
+                }
+            }
+        }
+        for (w2_vec, w2_base, _) in &b.writes {
+            if sym[w2_vec.0 as usize] == ws {
+                if !opt_expr_eq(w_base, w2_base) {
+                    return None;
+                }
+                if w2_vec != w_vec {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let kind = if let Some((_, acc, _)) = reduce {
+        VecLoopKind::ReduceSum {
+            stores: b.stores,
+            acc,
+            term: reduce_term?,
+        }
+    } else {
+        if b.stores.is_empty() {
+            return None;
+        }
+        VecLoopKind::Elementwise { stores: b.stores }
+    };
+
+    Some(cleanup_and_inline_single_temps(VecPlan {
+        start: start.clone(),
+        end: end.clone(),
+        accesses: b.accesses,
+        scalars: b.scalars,
+        temps: b.temps,
+        kind,
+        is_f32,
+    }))
+}
+
+fn remap_next_vecexpr(
+    e: VecExpr,
+    acc_remap: &[usize],
+    sc_remap: &[usize],
+    temp_base: usize,
+    prev_store_fwd: &HashMap<usize, usize>,
+) -> VecExpr {
+    match e {
+        VecExpr::VecElem(i) => {
+            let ga = acc_remap[i];
+            if let Some(&tid) = prev_store_fwd.get(&ga) {
+                VecExpr::Temp(tid)
+            } else {
+                VecExpr::VecElem(ga)
+            }
+        }
+        VecExpr::Scalar(i) => VecExpr::Scalar(sc_remap[i]),
+        VecExpr::Temp(i) => VecExpr::Temp(temp_base + i),
+        VecExpr::Unary { op, expr } => VecExpr::Unary {
+            op,
+            expr: Box::new(remap_next_vecexpr(
+                *expr,
+                acc_remap,
+                sc_remap,
+                temp_base,
+                prev_store_fwd,
+            )),
+        },
+        VecExpr::Binary { op, lhs, rhs } => VecExpr::Binary {
+            op,
+            lhs: Box::new(remap_next_vecexpr(
+                *lhs,
+                acc_remap,
+                sc_remap,
+                temp_base,
+                prev_store_fwd,
+            )),
+            rhs: Box::new(remap_next_vecexpr(
+                *rhs,
+                acc_remap,
+                sc_remap,
+                temp_base,
+                prev_store_fwd,
+            )),
+        },
+        VecExpr::Builtin { op, args } => VecExpr::Builtin {
+            op,
+            args: args
+                .into_iter()
+                .map(|a| remap_next_vecexpr(a, acc_remap, sc_remap, temp_base, prev_store_fwd))
+                .collect(),
+        },
+        VecExpr::Fma { op, a, b, c } => VecExpr::Fma {
+            op,
+            a: Box::new(remap_next_vecexpr(
+                *a,
+                acc_remap,
+                sc_remap,
+                temp_base,
+                prev_store_fwd,
+            )),
+            b: Box::new(remap_next_vecexpr(
+                *b,
+                acc_remap,
+                sc_remap,
+                temp_base,
+                prev_store_fwd,
+            )),
+            c: Box::new(remap_next_vecexpr(
+                *c,
+                acc_remap,
+                sc_remap,
+                temp_base,
+                prev_store_fwd,
+            )),
+        },
+        VecExpr::Const(c) => VecExpr::Const(c),
+    }
+}
+
+fn fuse_vecloop_pair(prev: VecPlan, next: VecPlan, sym: &[usize]) -> Option<VecPlan> {
+    if prev.is_f32 != next.is_f32
+        || !expr_eq(&prev.start, &next.start)
+        || !expr_eq(&prev.end, &next.end)
+    {
+        return None;
+    }
+    let prev_stores = match prev.kind {
+        VecLoopKind::Elementwise { stores } => stores,
+        VecLoopKind::ReduceSum { .. } => return None,
+    };
+    let (next_stores, next_reduce) = match next.kind {
+        VecLoopKind::Elementwise { stores } => (stores, None),
+        VecLoopKind::ReduceSum { stores, acc, term } => (stores, Some((acc, term))),
+    };
+
+    for ps_st in &prev_stores {
+        let pa = &prev.accesses[ps_st.access];
+        let psym = sym[pa.vec.0 as usize];
+        for na in &next.accesses {
+            if sym[na.vec.0 as usize] == psym
+                && (!opt_expr_eq(&pa.base, &na.base) || pa.vec != na.vec)
+            {
+                return None;
+            }
+        }
+    }
+    for n_st in &next_stores {
+        let na = &next.accesses[n_st.access];
+        let nsym = sym[na.vec.0 as usize];
+        for pa in &prev.accesses {
+            if sym[pa.vec.0 as usize] == nsym
+                && (!opt_expr_eq(&na.base, &pa.base) || na.vec != pa.vec)
+            {
+                return None;
+            }
+        }
+    }
+
+    let mut accesses = prev.accesses;
+    let mut acc_remap = Vec::with_capacity(next.accesses.len());
+    for na in next.accesses {
+        if let Some(pos) = accesses
+            .iter()
+            .position(|a| a.vec == na.vec && opt_expr_eq(&a.base, &na.base))
+        {
+            acc_remap.push(pos);
+        } else {
+            acc_remap.push(accesses.len());
+            accesses.push(na);
+        }
+    }
+
+    let mut scalars = prev.scalars;
+    let mut sc_remap = Vec::with_capacity(next.scalars.len());
+    for ns in next.scalars {
+        if let Some(pos) = scalars.iter().position(|s| expr_eq(s, &ns)) {
+            sc_remap.push(pos);
+        } else {
+            sc_remap.push(scalars.len());
+            scalars.push(ns);
+        }
+    }
+
+    let mut temps = prev.temps;
+    let mut stores = Vec::with_capacity(prev_stores.len() + next_stores.len());
+    let mut prev_store_fwd = HashMap::new();
+    for pst in prev_stores {
+        let tid = match pst.expr {
+            VecExpr::Temp(id) => id,
+            other => {
+                let id = temps.len();
+                temps.push(other);
+                id
+            }
+        };
+        prev_store_fwd.insert(pst.access, tid);
+        stores.push(VecStore {
+            access: pst.access,
+            expr: VecExpr::Temp(tid),
+        });
+    }
+
+    let temp_base = temps.len();
+    for nt in next.temps {
+        temps.push(remap_next_vecexpr(
+            nt,
+            &acc_remap,
+            &sc_remap,
+            temp_base,
+            &prev_store_fwd,
+        ));
+    }
+
+    for nst in next_stores {
+        let ga = acc_remap[nst.access];
+        let expr = remap_next_vecexpr(
+            nst.expr,
+            &acc_remap,
+            &sc_remap,
+            temp_base,
+            &prev_store_fwd,
+        );
+        if let Some(existing) = stores.iter_mut().find(|s| s.access == ga) {
+            existing.expr = expr;
+        } else {
+            stores.push(VecStore { access: ga, expr });
+        }
+    }
+
+    let kind = if let Some((acc, term)) = next_reduce {
+        let term = remap_next_vecexpr(term, &acc_remap, &sc_remap, temp_base, &prev_store_fwd);
+        VecLoopKind::ReduceSum { stores, acc, term }
+    } else {
+        VecLoopKind::Elementwise { stores }
+    };
+
+    Some(cleanup_and_inline_single_temps(VecPlan {
+        start: prev.start,
+        end: prev.end,
+        accesses,
+        scalars,
+        temps,
+        kind,
+        is_f32: prev.is_f32,
+    }))
 }
 
 #[cfg(test)]
@@ -2496,30 +3369,48 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // sin(0.0) -> 0.0, exp(0.0) -> 1.0
+        // sin(0.0) -> 0.0, exp(0.0) -> 1.0, !!x preserves normalized boolean
         let prog_trig = TypedProgram {
             fns: vec![],
             vars: vec![var(0, Type::Num, false)],
-            stmts: vec![TypedStmt::Assign {
-                var: VarId(0),
-                value: bin(
-                    BinOp::Add,
-                    TypedExpr {
-                        kind: TypedExprKind::Builtin {
-                            op: Builtin::Sin,
-                            args: vec![num_expr(0.0)],
+            stmts: vec![
+                TypedStmt::Assign {
+                    var: VarId(0),
+                    value: bin(
+                        BinOp::Add,
+                        TypedExpr {
+                            kind: TypedExprKind::Builtin {
+                                op: Builtin::Sin,
+                                args: vec![num_expr(0.0)],
+                            },
+                            ty: Type::Num,
+                        },
+                        TypedExpr {
+                            kind: TypedExprKind::Builtin {
+                                op: Builtin::Exp,
+                                args: vec![num_expr(0.0)],
+                            },
+                            ty: Type::Num,
+                        },
+                    ),
+                },
+                TypedStmt::Assign {
+                    var: VarId(0),
+                    value: TypedExpr {
+                        kind: TypedExprKind::Unary {
+                            op: UnOp::Not,
+                            expr: Box::new(TypedExpr {
+                                kind: TypedExprKind::Unary {
+                                    op: UnOp::Not,
+                                    expr: Box::new(vexpr(0, Type::Num)),
+                                },
+                                ty: Type::Num,
+                            }),
                         },
                         ty: Type::Num,
                     },
-                    TypedExpr {
-                        kind: TypedExprKind::Builtin {
-                            op: Builtin::Exp,
-                            args: vec![num_expr(0.0)],
-                        },
-                        ty: Type::Num,
-                    },
-                ),
-            }],
+                },
+            ],
         };
         let opt_t = optimize(prog_trig);
         assert!(matches!(
@@ -2531,6 +3422,16 @@ mod tests {
                 },
                 ..
             } if c == 1.0
+        ));
+        assert!(matches!(
+            opt_t.stmts[1],
+            TypedStmt::Assign {
+                value: TypedExpr {
+                    kind: TypedExprKind::Unary { op: UnOp::Not, .. },
+                    ..
+                },
+                ..
+            }
         ));
     }
 
@@ -2582,9 +3483,15 @@ mod tests {
         match &opt.stmts[1] {
             TypedStmt::VecLoop(plan) => {
                 assert_eq!(plan.accesses.len(), 3);
-                assert!(plan.accesses[0].base.is_some());
-                assert!(plan.accesses[1].base.is_none());
-                assert!(plan.accesses[2].base.is_some());
+                if let VecLoopKind::Elementwise { stores } = &plan.kind {
+                    assert!(plan.accesses[stores[0].access].base.is_some());
+                } else {
+                    panic!("expected Elementwise");
+                }
+                assert_eq!(
+                    plan.accesses.iter().filter(|a| a.base.is_some()).count(),
+                    2
+                );
             }
             other => panic!("expected offset VecLoop, got {other:?}"),
         }
@@ -2593,15 +3500,13 @@ mod tests {
 
     #[test]
     fn inline_math_fn_inside_for_vectorizes_and_keeps_non_math_fn_uninlined() {
-        // fn step(a, x, y) { let t = a * x; return t + y } -> inlined into for -> VecLoop(Fma)
-        // fn slow(s) { return s + "!" } -> stays Call
         let f_step = TypedFn {
             params: vec![VarId(0), VarId(1), VarId(2)],
             vars: vec![
                 var(0, Type::Num, false),
                 var(1, Type::Num, false),
                 var(2, Type::Num, false),
-                var(3, Type::Num, false), // t
+                var(3, Type::Num, false),
             ],
             ret_ty: Some(Type::Num),
             body: vec![
@@ -2636,10 +3541,10 @@ mod tests {
         let prog = TypedProgram {
             fns: vec![f_step, f_slow],
             vars: vec![
-                var(0, Type::Vec, false), // y
-                var(1, Type::Vec, false), // x
-                var(2, Type::Num, true),  // i
-                var(3, Type::Str, false), // s
+                var(0, Type::Vec, false),
+                var(1, Type::Vec, false),
+                var(2, Type::Num, true),
+                var(3, Type::Str, false),
             ],
             stmts: vec![
                 TypedStmt::For {
@@ -2678,18 +3583,22 @@ mod tests {
             ],
         };
         let opt = optimize(prog);
-        assert!(matches!(
-            opt.stmts[0],
+        match &opt.stmts[0] {
             TypedStmt::VecLoop(VecPlan {
-                kind: VecLoopKind::Elementwise {
-                    expr: VecExpr::Fma {
+                kind: VecLoopKind::Elementwise { stores },
+                ..
+            }) => {
+                assert_eq!(stores.len(), 1);
+                assert!(matches!(
+                    stores[0].expr,
+                    VecExpr::Fma {
                         op: FmaOp::Fmadd,
                         ..
                     }
-                },
-                ..
-            })
-        ));
+                ));
+            }
+            other => panic!("expected Elementwise Fma, got {other:?}"),
+        }
         assert!(matches!(
             opt.stmts[1],
             TypedStmt::Assign {
@@ -2707,7 +3616,6 @@ mod tests {
 
     #[test]
     fn review_fixes_nested_ret_scalar_mut_param_alias_and_inline_vecloop() {
-        // 1. Nested partial early return keeps fn uninlined (value & void)
         let nested_fn = TypedFn {
             params: vec![VarId(0)],
             ret_ty: Some(Type::Num),
@@ -2725,7 +3633,6 @@ mod tests {
                 TypedStmt::Return(Some(num_expr(20.0))),
             ],
         };
-        // 2. Uninlined fn with 2 Vec params & print still vectorizes dst[i]=src[i], rejects dst[i+1]=src[i]
         let shift_fn = TypedFn {
             params: vec![VarId(0), VarId(1), VarId(2)],
             ret_ty: None,
@@ -2749,7 +3656,6 @@ mod tests {
                 TypedStmt::Print(num_expr(1.0)),
             ],
         };
-        // 3. helper(w, m) inlined into caller(dummy, v, m) remaps VecLoop VarId from 0 to 1
         let helper_fn = TypedFn {
             params: vec![VarId(0), VarId(1)],
             ret_ty: None,
@@ -2782,16 +3688,15 @@ mod tests {
                     func: FnId(2),
                     args: vec![vexpr(1, Type::Vec), vexpr(2, Type::Num)],
                 },
-                TypedStmt::Print(num_expr(2.0)), // also tests non_math fn vectorizing math loop
+                TypedStmt::Print(num_expr(2.0)),
             ],
         };
-        // 4. Loop-local prop skips when RHS var x is reassigned in body[1..]
         let prog_vars = vec![
             var(0, Type::Vec, false),
-            var(1, Type::Num, false), // x
-            var(2, Type::Num, false), // t
-            var(3, Type::Num, true),  // i
-            var(4, Type::Num, false), // call res
+            var(1, Type::Num, false),
+            var(2, Type::Num, false),
+            var(3, Type::Num, true),
+            var(4, Type::Num, false),
         ];
         let main_stmts = vec![
             TypedStmt::Assign {
@@ -2830,7 +3735,6 @@ mod tests {
             vars: prog_vars,
             stmts: main_stmts,
         });
-        // nested_fn stayed a Call (not mis-inlined)
         assert!(matches!(
             opt.stmts[0],
             TypedStmt::Assign {
@@ -2841,11 +3745,8 @@ mod tests {
                 ..
             }
         ));
-        // Loop-local prop kept t assignment (body.len() == 3)
         assert!(matches!(&opt.stmts[1], TypedStmt::For { body, .. } if body.len() == 3));
-        // shift_fn (2 Vec params) did NOT vectorize dst[i+1]=src[i]
         assert!(matches!(opt.fns[1].body[0], TypedStmt::For { .. }));
-        // caller_fn (non-math due to print) inlined helper_fn and vectorized v (VarId(1)), NOT w (VarId(0))
         match &opt.fns[3].body[0] {
             TypedStmt::VecLoop(plan) => assert_eq!(plan.accesses[0].vec, VarId(1)),
             other => panic!("expected VecLoop for inlined helper in caller_fn, got {other:?}"),
@@ -2855,11 +3756,11 @@ mod tests {
     #[test]
     fn vec32_vectorizes_with_is_f32_and_rejects_mixed_precision() {
         let vars = vec![
-            var(0, Type::Vec32, false), // a32
-            var(1, Type::Vec32, false), // b32
-            var(2, Type::Vec, false),   // c64
-            var(3, Type::Num, true),    // i
-            var(4, Type::Num, false),   // t
+            var(0, Type::Vec32, false),
+            var(1, Type::Vec32, false),
+            var(2, Type::Vec, false),
+            var(3, Type::Num, true),
+            var(4, Type::Num, false),
         ];
         let stmts = vec![
             TypedStmt::For {
@@ -2902,5 +3803,97 @@ mod tests {
         });
         assert!(matches!(opt.stmts[0], TypedStmt::VecLoop(VecPlan { is_f32: true, .. })));
         assert!(matches!(opt.stmts[1], TypedStmt::For { .. }));
+    }
+
+    #[test]
+    fn fuse_elementwise_to_reduce_with_swap_alias_and_break_guard() {
+        // Double-buffer swap + multi-stmt fusion + store-to-load Temp + break never vectorizes
+        let vars = vec![
+            var(0, Type::Vec, false), // a
+            var(1, Type::Vec, false), // b
+            var(2, Type::Vec, false), // tmp
+            var(3, Type::Num, true),  // i
+            var(4, Type::Num, true),  // step
+            var(5, Type::Num, false), // acc
+            var(6, Type::Num, false), // d
+        ];
+        let stmts = vec![
+            TypedStmt::For {
+                var: VarId(4),
+                start: num_expr(0.0),
+                end: num_expr(3.0),
+                body: vec![
+                    TypedStmt::For {
+                        var: VarId(3),
+                        start: num_expr(0.0),
+                        end: num_expr(10.0),
+                        body: vec![TypedStmt::IndexAssign {
+                            vec: VarId(1),
+                            index: vexpr(3, Type::Num),
+                            value: bin(BinOp::Add, idx_expr(0, vexpr(3, Type::Num)), num_expr(1.0)),
+                        }],
+                    },
+                    TypedStmt::Let { var: VarId(2), value: vexpr(0, Type::Vec) },
+                    TypedStmt::Assign { var: VarId(0), value: vexpr(1, Type::Vec) },
+                    TypedStmt::Assign { var: VarId(1), value: vexpr(2, Type::Vec) },
+                ],
+            },
+            TypedStmt::For {
+                var: VarId(3),
+                start: num_expr(0.0),
+                end: num_expr(10.0),
+                body: vec![
+                    TypedStmt::Let {
+                        var: VarId(6),
+                        value: bin(BinOp::Mul, idx_expr(0, vexpr(3, Type::Num)), num_expr(2.0)),
+                    },
+                    TypedStmt::IndexAssign {
+                        vec: VarId(1),
+                        index: vexpr(3, Type::Num),
+                        value: vexpr(6, Type::Num),
+                    },
+                ],
+            },
+            TypedStmt::For {
+                var: VarId(3),
+                start: num_expr(0.0),
+                end: num_expr(10.0),
+                body: vec![TypedStmt::Assign {
+                    var: VarId(5),
+                    value: bin(BinOp::Add, vexpr(5, Type::Num), idx_expr(1, vexpr(3, Type::Num))),
+                }],
+            },
+            TypedStmt::For {
+                var: VarId(3),
+                start: num_expr(0.0),
+                end: num_expr(10.0),
+                body: vec![
+                    TypedStmt::IndexAssign {
+                        vec: VarId(0),
+                        index: vexpr(3, Type::Num),
+                        value: num_expr(0.0),
+                    },
+                    TypedStmt::Break,
+                ],
+            },
+        ];
+        let opt = optimize(TypedProgram { fns: vec![], vars, stmts });
+        assert!(matches!(
+            &opt.stmts[0],
+            TypedStmt::For { body, .. } if matches!(body[0], TypedStmt::VecLoop(_))
+        ));
+        match &opt.stmts[1] {
+            TypedStmt::VecLoop(VecPlan {
+                temps,
+                kind: VecLoopKind::ReduceSum { stores, term, .. },
+                ..
+            }) => {
+                assert_eq!(temps.len(), 1);
+                assert_eq!(stores.len(), 1);
+                assert!(matches!(term, VecExpr::Temp(0)));
+            }
+            other => panic!("expected fused ReduceSum, got {other:?}"),
+        }
+        assert!(matches!(opt.stmts[2], TypedStmt::For { .. }));
     }
 }

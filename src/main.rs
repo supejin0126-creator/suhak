@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::CompileOptions;
 
-const USAGE: &str = "usage:\n  suhak build <in.math> [-o <out.exe>] [--dump-ir] [--dump-ptx] [--trace-tier]\n  suhak run <in.math> [--dump-ir] [--dump-ptx] [--trace-tier]";
+const USAGE: &str = "usage:\n  suhak build <in.math> [-o <out.exe>] [--dump-ir] [--dump-ptx] [--trace-tier] [--strict-fp32]\n  suhak run <in.math> [--dump-ir] [--dump-ptx] [--trace-tier] [--strict-fp32]";
 
 struct TempFile(PathBuf);
 
@@ -50,6 +50,7 @@ fn parse_args(args: &[String], allow_output: bool) -> Result<ParsedArgs, String>
             "--dump-ir" => parsed.dump_ir = true,
             "--dump-ptx" => parsed.dump_ptx = true,
             "--trace-tier" => parsed.opts.trace_tier = true,
+            "--strict-fp32" => parsed.opts.strict_fp32 = true,
             s if s.starts_with('-') || has_input => return Err(USAGE.into()),
             s => {
                 parsed.input = PathBuf::from(s);
@@ -75,7 +76,7 @@ fn compile_file(parsed: &ParsedArgs) -> Result<Vec<u8>, String> {
         eprint!("{}", ast::dump_ir(&optimized));
     }
     if parsed.dump_ptx {
-        let ptx = codegen::dump_ptx(&optimized);
+        let ptx = codegen::dump_ptx(&optimized, parsed.opts);
         if ptx.ends_with('\n') {
             eprint!("{ptx}");
         } else if !ptx.is_empty() {

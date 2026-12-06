@@ -178,6 +178,16 @@ impl Parser {
             }
             TokenKind::If => self.parse_if(),
             TokenKind::Else => Err(self.err(tok.span, "unexpected 'else'")),
+            TokenKind::Break => {
+                self.bump();
+                self.expect_stmt_end()?;
+                Ok(Stmt::Break { span: tok.span })
+            }
+            TokenKind::Continue => {
+                self.bump();
+                self.expect_stmt_end()?;
+                Ok(Stmt::Continue { span: tok.span })
+            }
             _ => {
                 let lhs = self.parse_expr()?;
                 if matches!(self.peek_kind(), TokenKind::Eq) {
@@ -250,7 +260,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_eq()
+        self.parse_or()
     }
 
     fn parse_binop(
@@ -273,6 +283,20 @@ impl Parser {
             };
         }
         Ok(lhs)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        self.parse_binop(Self::parse_and, |k| match k {
+            TokenKind::OrOr => Some(BinOp::Or),
+            _ => None,
+        })
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        self.parse_binop(Self::parse_eq, |k| match k {
+            TokenKind::AndAnd => Some(BinOp::And),
+            _ => None,
+        })
     }
 
     fn parse_eq(&mut self) -> Result<Expr, String> {
@@ -305,17 +329,23 @@ impl Parser {
         self.parse_binop(Self::parse_unary, |k| match k {
             TokenKind::Star => Some(BinOp::Mul),
             TokenKind::Slash => Some(BinOp::Div),
+            TokenKind::Percent => Some(BinOp::Mod),
             _ => None,
         })
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        if matches!(self.peek_kind(), TokenKind::Minus) {
+        let op = match self.peek_kind() {
+            TokenKind::Minus => Some(UnOp::Neg),
+            TokenKind::Bang => Some(UnOp::Not),
+            _ => None,
+        };
+        if let Some(op) = op {
             let tok = self.bump();
             let expr = self.parse_unary()?;
             return Ok(Expr {
                 kind: ExprKind::Unary {
-                    op: UnOp::Neg,
+                    op,
                     expr: Box::new(expr),
                 },
                 span: tok.span,
@@ -423,5 +453,19 @@ mod tests {
         assert!(matches!(p.fns[0].body[1], Stmt::Return { value: None, .. }));
         assert_eq!(p.stmts.len(), 1);
         assert!(parse("if 1 { fn inner() {} }").is_err());
+    }
+
+    #[test]
+    fn v4_precedence_and_loop_ctrl() {
+        // unary (!, -) > % > + > == > && > ||
+        let p = parse("let x = !a % 2 + 1 == 0 && b || c\nwhile x { if b { break } else { continue } }\n").unwrap();
+        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let ExprKind::Binary { op: BinOp::Or, lhs, .. } = &value.kind else { panic!() };
+        let ExprKind::Binary { op: BinOp::And, lhs, .. } = &lhs.kind else { panic!() };
+        let ExprKind::Binary { op: BinOp::Eq, lhs, .. } = &lhs.kind else { panic!() };
+        let ExprKind::Binary { op: BinOp::Add, lhs, .. } = &lhs.kind else { panic!() };
+        let ExprKind::Binary { op: BinOp::Mod, lhs, .. } = &lhs.kind else { panic!() };
+        assert!(matches!(lhs.kind, ExprKind::Unary { op: UnOp::Not, .. }));
+        assert!(matches!(p.stmts[1], Stmt::While { .. }));
     }
 }

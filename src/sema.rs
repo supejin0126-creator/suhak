@@ -79,6 +79,7 @@ struct ScopeCtx {
     ret_ty: Option<Option<Type>>,
     in_fn: bool,
     allow_pending: bool,
+    loop_depth: u32,
     pending_ids: Vec<FnId>,
     saw_pending_val: bool,
 }
@@ -92,6 +93,7 @@ impl ScopeCtx {
             ret_ty: None,
             in_fn,
             allow_pending,
+            loop_depth: 0,
             pending_ids: Vec::new(),
             saw_pending_val: false,
         }
@@ -378,8 +380,10 @@ impl<'a> Sema<'a> {
                 let start = self.expect_type(ctx, start, Type::Num, "loop start")?;
                 let end = self.expect_type(ctx, end, Type::Num, "loop end")?;
                 ctx.push_scope();
+                ctx.loop_depth += 1;
                 let var_id = ctx.define_var(var.clone(), Type::Num, true);
                 let body_res = self.check_stmts(ctx, body);
+                ctx.loop_depth -= 1;
                 ctx.pop_scope();
                 Ok(TypedStmt::For {
                     var: var_id,
@@ -390,8 +394,25 @@ impl<'a> Sema<'a> {
             }
             Stmt::While { cond, body } => {
                 let cond = self.expect_type(ctx, cond, Type::Num, "while condition")?;
-                let body = self.check_block(ctx, body)?;
-                Ok(TypedStmt::While { cond, body })
+                ctx.loop_depth += 1;
+                let body_res = self.check_block(ctx, body);
+                ctx.loop_depth -= 1;
+                Ok(TypedStmt::While {
+                    cond,
+                    body: body_res?,
+                })
+            }
+            Stmt::Break { span } => {
+                if ctx.loop_depth == 0 {
+                    return Err(SemaErr::Fatal(err(*span, "break outside loop")));
+                }
+                Ok(TypedStmt::Break)
+            }
+            Stmt::Continue { span } => {
+                if ctx.loop_depth == 0 {
+                    return Err(SemaErr::Fatal(err(*span, "continue outside loop")));
+                }
+                Ok(TypedStmt::Continue)
             }
             Stmt::If {
                 cond,
@@ -566,14 +587,15 @@ impl<'a> Sema<'a> {
                     ty: Type::Num,
                 })
             }
-            ExprKind::Unary {
-                op: UnOp::Neg,
-                expr: inner,
-            } => {
-                let inner_t = self.expect_type(ctx, inner, Type::Num, "unary '-' operand")?;
+            ExprKind::Unary { op, expr: inner } => {
+                let label = match op {
+                    UnOp::Neg => "unary '-' operand",
+                    UnOp::Not => "unary '!' operand",
+                };
+                let inner_t = self.expect_type(ctx, inner, Type::Num, label)?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::Unary {
-                        op: UnOp::Neg,
+                        op: *op,
                         expr: Box::new(inner_t),
                     },
                     ty: Type::Num,
@@ -613,10 +635,13 @@ impl<'a> Sema<'a> {
                     BinOp::Sub
                     | BinOp::Mul
                     | BinOp::Div
+                    | BinOp::Mod
                     | BinOp::Lt
                     | BinOp::Le
                     | BinOp::Gt
-                    | BinOp::Ge => {
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or => {
                         if l.ty != Type::Num || r.ty != Type::Num {
                             return Err(SemaErr::Fatal(err(
                                 expr.span,
@@ -725,10 +750,12 @@ impl<'a> Sema<'a> {
             | Builtin::Cos
             | Builtin::Exp
             | Builtin::Log
+            | Builtin::Tanh
+            | Builtin::Floor
             | Builtin::Sum
             | Builtin::Len => (1, 1),
             Builtin::Vec | Builtin::Vec32 => (1, 2),
-            Builtin::Min | Builtin::Max | Builtin::Dot => (2, 2),
+            Builtin::Min | Builtin::Max | Builtin::Pow | Builtin::Dot => (2, 2),
             Builtin::Fma => (3, 3),
             Builtin::Matmul | Builtin::Matmul32 | Builtin::Print => unreachable!(),
         };
@@ -806,6 +833,18 @@ impl<'a> Sema<'a> {
     }
 }
 
+fn has_direct_break(stmts: &[TypedStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        TypedStmt::Break => true,
+        TypedStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_direct_break(then_body) || has_direct_break(else_body),
+        _ => false,
+    })
+}
+
 fn all_paths_return(stmts: &[TypedStmt]) -> bool {
     stmts.iter().any(|s| match s {
         TypedStmt::Return(_) => true,
@@ -814,6 +853,10 @@ fn all_paths_return(stmts: &[TypedStmt]) -> bool {
             else_body,
             ..
         } => !else_body.is_empty() && all_paths_return(then_body) && all_paths_return(else_body),
+        TypedStmt::While { cond, body } => {
+            matches!(cond.kind, TypedExprKind::Num(v) if v != 0.0 && !v.is_nan())
+                && !has_direct_break(body)
+        }
         _ => false,
     })
 }
@@ -911,10 +954,27 @@ print(sin(0) + cos(0) + exp(0) + log(1) + len(c) + len(d) + len(c32) + len(d32) 
     }
 
     #[test]
+    fn check_v4_loop_ctrl_ops_and_builtins() {
+        assert!(check(&parse("break").unwrap()).is_err());
+        assert!(check(&parse("continue").unwrap()).is_err());
+        assert!(check(&parse("for i in 0..3 { break }\ncontinue").unwrap()).is_err());
+        assert!(check(&parse("fn f() { break }\nf()").unwrap()).is_err());
+        assert!(check(&parse(r#"let x = !"s""#).unwrap()).is_err());
+        assert!(check(&parse(r#"let x = "a" && 1"#).unwrap()).is_err());
+        assert!(check(&parse(r#"let x = 5 % "a""#).unwrap()).is_err());
+        assert!(check(&parse("fn f(x) { while 1 { if x > 0 { break } return 1 } }\nlet y = f(1)").unwrap()).is_err());
+        assert!(check(&parse("fn f(x) { while 1 { if x > 0 { return x } x = x + 1 } }\nlet y = f(1)").unwrap()).is_ok());
+        assert!(check(&parse("print(pow(2, 3) + tanh(0.5) + floor(2.9) + (!0 && 1 || 0) + (7 % 3))").unwrap()).is_ok());
+    }
+
+    #[test]
     fn check_examples_parse_and_typecheck() {
         for path in [
             "examples/bench_math_vs_nonmath.math",
             "examples/matmul.math",
+            "examples/mlp.math",
+            "examples/nbody.math",
+            "examples/heat2d.math",
         ] {
             let src = std::fs::read_to_string(path).unwrap();
             let prog = parse(&src).unwrap();

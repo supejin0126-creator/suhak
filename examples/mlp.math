@@ -1,0 +1,98 @@
+// Batched 3-layer MLP inference: matmul32 (WMMA default or --strict-fp32) + bias + tanh + softmax
+
+fn fill_weights(v, rows, cols, scale) {
+    for i in 0..rows {
+        let base = i * cols
+        for j in 0..cols {
+            let idx = (i * 7 + j * 13) % 19 - 9
+            v[base + j] = idx * scale
+        }
+    }
+}
+
+fn add_bias_tanh(h, bias, batch, dim) {
+    for r in 0..batch {
+        let row = r * dim
+        for c in 0..dim {
+            let z = h[row + c] + bias[c]
+            h[row + c] = tanh(z)
+        }
+    }
+}
+
+let b = 256
+let d0 = 128
+let d1 = 256
+let d2 = 128
+let nc = 16
+
+let x = vec32(b * d0)
+let w1 = vec32(d0 * d1)
+let b1 = vec32(d1, 0.05)
+let w2 = vec32(d1 * d2)
+let b2 = vec32(d2, -0.03)
+let w3 = vec32(d2 * nc)
+let b3 = vec32(nc, 0.01)
+
+fill_weights(x, b, d0, 0.02)
+fill_weights(w1, d0, d1, 0.01)
+fill_weights(w2, d1, d2, 0.01)
+fill_weights(w3, d2, nc, 0.02)
+
+// Warmup pass
+let warm = matmul32(x, w1, b, d0, d1)
+let warm0 = warm[0]
+
+let t0 = clock()
+let h1 = matmul32(x, w1, b, d0, d1)
+add_bias_tanh(h1, b1, b, d1)
+
+let h2 = matmul32(h1, w2, b, d1, d2)
+add_bias_tanh(h2, b2, b, d2)
+
+let logits = matmul32(h2, w3, b, d2, nc)
+
+// Numerically stable softmax over each row -> verify probability sum == B
+let probs = vec32(b * nc)
+for r in 0..b {
+    let row = r * nc
+    let mx = logits[row] + b3[0]
+    for c in 1..nc {
+        let v = logits[row + c] + b3[c]
+        if v > mx {
+            mx = v
+        }
+    }
+    let denom = 0.0
+    for c in 0..nc {
+        let p = exp((logits[row + c] + b3[c]) - mx)
+        probs[row + c] = p
+        denom = denom + p
+    }
+    let inv = 1.0 / denom
+    for c in 0..nc {
+        probs[row + c] = probs[row + c] * inv
+    }
+}
+let t1 = clock()
+
+// Find top-1 class for sample 0
+let best_c = 0
+let best_p = probs[0]
+for c in 1..nc {
+    if probs[c] > best_p {
+        best_p = probs[c]
+        best_c = c
+    }
+}
+
+print("mlp batch / classes:")
+print(b)
+print(nc)
+print("sample 0 top class / prob:")
+print(best_c)
+print(best_p)
+print("total prob sum (expect 256):")
+print(sum(probs) + 0.0 * warm0)
+print("elapsed_ms:")
+print((t1 - t0) * 1000.0)

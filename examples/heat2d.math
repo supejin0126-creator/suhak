@@ -1,0 +1,57 @@
+// 2D Heat diffusion stencil (double-buffered NxN grid, fused offset VecPlan + break + scope RC)
+
+let n = 128
+let max_steps = 300
+let alpha = 0.2
+let tol = 0.015
+
+let u = vec(n * n, 0.0)
+let u_next = vec(n * n, 0.0)
+
+// Hot top boundary (row 0 = 100.0)
+for c in 0..n {
+    u[c] = 100.0
+    u_next[c] = 100.0
+}
+
+let steps_run = 0
+let last_diff = 0.0
+let inv_inner = 1.0 / ((n - 2) * (n - 2))
+
+let t0 = clock()
+for step in 0..max_steps {
+    let diff_sum = 0.0
+    for r in 1..(n - 1) {
+        let row = r * n
+        let up = row - n
+        let dn = row + n
+        let left = row - 1
+        let right = row + 1
+        for c in 1..(n - 1) {
+            let cur = u[row + c]
+            let lap = u[up + c] + u[dn + c] + u[left + c] + u[right + c] - 4.0 * cur
+            let next_val = cur + alpha * lap
+            u_next[row + c] = next_val
+            diff_sum = diff_sum + abs(next_val - cur)
+        }
+    }
+    let tmp = u
+    u = u_next
+    u_next = tmp
+    steps_run = step + 1
+    last_diff = diff_sum * inv_inner
+    if step >= 20 && last_diff < tol {
+        break
+    }
+}
+let t1 = clock()
+
+let center = u[floor(n / 2) * n + floor(n / 2)]
+print("heat2d N / steps_run:")
+print(n)
+print(steps_run)
+print("center temp / avg_diff:")
+print(center)
+print(last_diff)
+print("elapsed_ms:")
+print((t1 - t0) * 1000.0)

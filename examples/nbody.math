@@ -1,0 +1,115 @@
+// N-body gravitational simulation (Velocity-Verlet integration + energy conservation check)
+
+fn total_energy(x, y, z, vx, vy, vz, m, n, g, eps2) {
+    let ke = 0.0
+    let pe = 0.0
+    for i in 0..n {
+        let v2 = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]
+        ke = ke + 0.5 * m[i] * v2
+        for j in (i + 1)..n {
+            let dx = x[j] - x[i]
+            let dy = y[j] - y[i]
+            let dz = z[j] - z[i]
+            let r = sqrt(dx * dx + dy * dy + dz * dz + eps2)
+            pe = pe - g * m[i] * m[j] / r
+        }
+    }
+    return ke + pe
+}
+
+fn compute_accel(x, y, z, ax, ay, az, m, n, g, eps2) {
+    for i in 0..n {
+        let s_x = 0.0
+        let s_y = 0.0
+        let s_z = 0.0
+        let xi = x[i]
+        let yi = y[i]
+        let zi = z[i]
+        for j in 0..n {
+            if i == j { continue }
+            let dx = x[j] - xi
+            let dy = y[j] - yi
+            let dz = z[j] - zi
+            let r2 = dx * dx + dy * dy + dz * dz + eps2
+            let inv_r3 = g * m[j] * pow(r2, -1.5)
+            s_x = s_x + dx * inv_r3
+            s_y = s_y + dy * inv_r3
+            s_z = s_z + dz * inv_r3
+        }
+        ax[i] = s_x
+        ay[i] = s_y
+        az[i] = s_z
+    }
+}
+
+let n = 128
+let steps = 20
+let dt = 0.005
+let g = 1.0
+let eps2 = 0.05
+
+let x = vec(n)
+let y = vec(n)
+let z = vec(n)
+let vx = vec(n)
+let vy = vec(n)
+let vz = vec(n)
+let ax = vec(n)
+let ay = vec(n)
+let az = vec(n)
+let m = vec(n)
+
+// Deterministic ring + inclination setup using floor, %, sin, cos
+for i in 0..n {
+    let ring = floor(i / 16) + 1.0
+    let ang = (i % 16) * 0.39269908169872414
+    x[i] = ring * cos(ang)
+    y[i] = ring * sin(ang)
+    z[i] = 0.1 * sin(i * 0.7)
+    let speed = sqrt(2.0 / ring)
+    vx[i] = -speed * sin(ang)
+    vy[i] = speed * cos(ang)
+    vz[i] = 0.0
+    m[i] = 0.05 + (i % 4) * 0.01
+}
+
+let e0 = total_energy(x, y, z, vx, vy, vz, m, n, g, eps2)
+compute_accel(x, y, z, ax, ay, az, m, n, g, eps2)
+
+let t0 = clock()
+let half_dt = 0.5 * dt
+for s in 0..steps {
+    // Half-kick + drift (fused VecPlans)
+    for i in 0..n {
+        let nvx = vx[i] + half_dt * ax[i]
+        let nvy = vy[i] + half_dt * ay[i]
+        let nvz = vz[i] + half_dt * az[i]
+        vx[i] = nvx
+        vy[i] = nvy
+        vz[i] = nvz
+        x[i] = x[i] + dt * nvx
+        y[i] = y[i] + dt * nvy
+        z[i] = z[i] + dt * nvz
+    }
+    compute_accel(x, y, z, ax, ay, az, m, n, g, eps2)
+    for i in 0..n {
+        vx[i] = vx[i] + half_dt * ax[i]
+        vy[i] = vy[i] + half_dt * ay[i]
+        vz[i] = vz[i] + half_dt * az[i]
+    }
+}
+let t1 = clock()
+
+let e1 = total_energy(x, y, z, vx, vy, vz, m, n, g, eps2)
+let rel_drift = abs(e1 - e0) / abs(e0)
+
+print("nbody N / steps:")
+print(n)
+print(steps)
+print("E0 / E1:")
+print(e0)
+print(e1)
+print("relative energy drift:")
+print(rel_drift)
+print("elapsed_ms:")
+print((t1 - t0) * 1000.0)

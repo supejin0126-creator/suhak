@@ -1,10 +1,10 @@
 //! Direct PTX kernel emitter for CUDA (`nvcuda.dll`) backend.
-//! Emits standalone FP64 kernels for `dot`, `sum`, tiled `matmul`, and `VecPlan` loops
-//! with pure-PTX `< 1e-12` error `sin`, `cos`, `exp`, and `log`.
+//! Emits standalone FP64/FP32/WMMA kernels for `dot`, `sum`, `matmul`/`matmul32`, and fused `VecPlan`
+//! loops with pure-PTX `sin`, `cos`, `exp`, `log`, `pow`, `tanh`, and `floor`.
 
 use std::fmt::Write;
 
-use crate::ast::{BinOp, FmaOp, UnOp, VecBuiltin, VecExpr, VecLoopKind, VecPlan};
+use crate::ast::{BinOp, FmaOp, UnOp, VecBuiltin, VecExpr, VecLoopKind, VecPlan, VecStore};
 
 fn f64_hex(v: f64) -> String {
     format!("0d{:016X}", v.to_bits())
@@ -131,7 +131,8 @@ L_log_m_ok:
     add.rn.f64 %den, %m, {one};
     div.rn.f64 %u, %num, %den;
     mul.rn.f64 %w, %u, %u;
-    mov.f64 %poly, {l7};
+    mov.f64 %poly, {l8};
+    fma.rn.f64 %poly, %poly, %w, {l7};
     fma.rn.f64 %poly, %poly, %w, {l6};
     fma.rn.f64 %poly, %poly, %w, {l5};
     fma.rn.f64 %poly, %poly, %w, {l4};
@@ -164,6 +165,7 @@ L_log_pinf:
         half = f64_hex(0.5),
         one = f64_hex(1.0),
         two = f64_hex(2.0),
+        l8 = f64_hex(1.0 / 17.0),
         l7 = f64_hex(1.0 / 15.0),
         l6 = f64_hex(1.0 / 13.0),
         l5 = f64_hex(1.0 / 11.0),
@@ -464,6 +466,268 @@ L_sc32_nan:
         one = f32_hex(1.0),
         qnan = f32_hex(f32::NAN),
     );
+
+    // FP64 tanh(x): Taylor poly for |x|<0.125, exp(2|x|) for [0.125, 20), +-1 for >=20
+    let _ = writeln!(
+        out,
+        r#"
+.func (.reg .f64 %res) dev_tanh(.reg .f64 %x) {{
+    .reg .pred %p, %p_neg;
+    .reg .f64 %ax, %x2, %poly, %t, %e, %num, %den;
+    testp.notanumber.f64 %p, %x;
+    @%p bra L_th_nan;
+    abs.f64 %ax, %x;
+    setp.lt.f64 %p, %ax, {small};
+    @%p bra L_th_small;
+    setp.ge.f64 %p, %ax, {sat};
+    @%p bra L_th_sat;
+    mul.rn.f64 %t, %ax, {two};
+    {{ .reg .f64 %pa; mov.f64 %pa, %t; call.uni (%e), dev_exp, (%pa); }}
+    sub.rn.f64 %num, %e, {one};
+    add.rn.f64 %den, %e, {one};
+    div.rn.f64 %res, %num, %den;
+    setp.lt.f64 %p_neg, %x, {zero};
+    @%p_neg neg.f64 %res, %res;
+    ret;
+L_th_small:
+    mul.rn.f64 %x2, %x, %x;
+    mov.f64 %poly, {c13};
+    fma.rn.f64 %poly, %poly, %x2, {c11};
+    fma.rn.f64 %poly, %poly, %x2, {c9};
+    fma.rn.f64 %poly, %poly, %x2, {c7};
+    fma.rn.f64 %poly, %poly, %x2, {c5};
+    fma.rn.f64 %poly, %poly, %x2, {c3};
+    mul.rn.f64 %t, %x, %x2;
+    fma.rn.f64 %res, %poly, %t, %x;
+    ret;
+L_th_sat:
+    mov.f64 %res, {one};
+    setp.lt.f64 %p_neg, %x, {zero};
+    @%p_neg neg.f64 %res, %res;
+    ret;
+L_th_nan:
+    mov.f64 %res, %x;
+    ret;
+}}"#,
+        small = f64_hex(0.125),
+        sat = f64_hex(20.0),
+        two = f64_hex(2.0),
+        one = f64_hex(1.0),
+        zero = f64_hex(0.0),
+        c3 = f64_hex(-1.0 / 3.0),
+        c5 = f64_hex(2.0 / 15.0),
+        c7 = f64_hex(-17.0 / 315.0),
+        c9 = f64_hex(62.0 / 2835.0),
+        c11 = f64_hex(-1382.0 / 155925.0),
+        c13 = f64_hex(21844.0 / 6081075.0),
+    );
+
+    // FP32 tanh(x)
+    let _ = writeln!(
+        out,
+        r#"
+.func (.reg .f32 %res) dev_tanh_f32(.reg .f32 %x) {{
+    .reg .pred %p, %p_neg;
+    .reg .f32 %ax, %x2, %poly, %t, %e, %num, %den;
+    testp.notanumber.f32 %p, %x;
+    @%p bra L_th32_nan;
+    abs.f32 %ax, %x;
+    setp.lt.f32 %p, %ax, {small};
+    @%p bra L_th32_small;
+    setp.ge.f32 %p, %ax, {sat};
+    @%p bra L_th32_sat;
+    mul.rn.f32 %t, %ax, {two};
+    {{ .reg .f32 %pa; mov.f32 %pa, %t; call.uni (%e), dev_exp_f32, (%pa); }}
+    sub.rn.f32 %num, %e, {one};
+    add.rn.f32 %den, %e, {one};
+    div.rn.f32 %res, %num, %den;
+    setp.lt.f32 %p_neg, %x, {zero};
+    @%p_neg neg.f32 %res, %res;
+    ret;
+L_th32_small:
+    mul.rn.f32 %x2, %x, %x;
+    mov.f32 %poly, {c9};
+    fma.rn.f32 %poly, %poly, %x2, {c7};
+    fma.rn.f32 %poly, %poly, %x2, {c5};
+    fma.rn.f32 %poly, %poly, %x2, {c3};
+    mul.rn.f32 %t, %x, %x2;
+    fma.rn.f32 %res, %poly, %t, %x;
+    ret;
+L_th32_sat:
+    mov.f32 %res, {one};
+    setp.lt.f32 %p_neg, %x, {zero};
+    @%p_neg neg.f32 %res, %res;
+    ret;
+L_th32_nan:
+    mov.f32 %res, %x;
+    ret;
+}}"#,
+        small = f32_hex(0.25),
+        sat = f32_hex(10.0),
+        two = f32_hex(2.0),
+        one = f32_hex(1.0),
+        zero = f32_hex(0.0),
+        c3 = f32_hex(-1.0 / 3.0),
+        c5 = f32_hex(2.0 / 15.0),
+        c7 = f32_hex(-17.0 / 315.0),
+        c9 = f32_hex(62.0 / 2835.0),
+    );
+
+    // FP64 pow(x, y)
+    let _ = writeln!(
+        out,
+        r#"
+.func (.reg .f64 %res) dev_pow(.reg .f64 %x, .reg .f64 %y) {{
+    .reg .pred %p, %p_negx, %p_yint, %p_yodd, %p_infx, %p_infy, %p_gt1, %p_ylt0;
+    .reg .f64 %ax, %yt, %yh, %yf, %lnx, %arg;
+    .reg .u64 %xbits;
+    setp.eq.f64 %p, %y, {zero};
+    @%p bra L_pow_one;
+    setp.eq.f64 %p, %x, {one};
+    @%p bra L_pow_one;
+    testp.notanumber.f64 %p, %x;
+    @%p bra L_pow_nan;
+    testp.notanumber.f64 %p, %y;
+    @%p bra L_pow_nan;
+    mov.b64 %xbits, %x;
+    and.b64 %xbits, %xbits, 0x8000000000000000;
+    setp.ne.u64 %p_negx, %xbits, 0;
+    abs.f64 %ax, %x;
+    testp.infinite.f64 %p_infy, %y;
+    setp.eq.f64 %p_yint, {zero}, {one};
+    setp.eq.f64 %p_yodd, {zero}, {one};
+    @%p_infy bra L_pow_y_done;
+    cvt.rzi.f64.f64 %yt, %y;
+    setp.eq.f64 %p_yint, %y, %yt;
+    @!%p_yint bra L_pow_y_done;
+    mul.rn.f64 %yh, %y, {half};
+    cvt.rmi.f64.f64 %yf, %yh;
+    setp.ne.f64 %p_yodd, %yh, %yf;
+L_pow_y_done:
+    setp.lt.f64 %p_ylt0, %y, {zero};
+    setp.eq.f64 %p, %ax, {zero};
+    @%p bra L_pow_xz;
+    @%p_infy bra L_pow_yi;
+    testp.infinite.f64 %p_infx, %x;
+    @%p_infx bra L_pow_xi;
+    @!%p_negx bra L_pow_fin;
+    @!%p_yint bra L_pow_nan;
+L_pow_fin:
+    {{ .reg .f64 %pa; mov.f64 %pa, %ax; call.uni (%lnx), dev_log, (%pa); }}
+    mul.rn.f64 %arg, %y, %lnx;
+    {{ .reg .f64 %pa; mov.f64 %pa, %arg; call.uni (%res), dev_exp, (%pa); }}
+    @!%p_negx bra L_pow_ret;
+    @%p_yodd neg.f64 %res, %res;
+    ret;
+L_pow_xz:
+    selp.f64 %res, {pinf}, {zero}, %p_ylt0;
+    @!%p_negx bra L_pow_ret;
+    @%p_yodd neg.f64 %res, %res;
+    ret;
+L_pow_xi:
+    selp.f64 %res, {zero}, {pinf}, %p_ylt0;
+    @!%p_negx bra L_pow_ret;
+    @%p_yodd neg.f64 %res, %res;
+    ret;
+L_pow_yi:
+    setp.eq.f64 %p, %ax, {one};
+    @%p bra L_pow_one;
+    setp.gt.f64 %p_gt1, %ax, {one};
+    xor.pred %p, %p_gt1, %p_ylt0;
+    selp.f64 %res, {pinf}, {zero}, %p;
+    ret;
+L_pow_one:
+    mov.f64 %res, {one};
+    ret;
+L_pow_nan:
+    mov.f64 %res, {qnan};
+L_pow_ret:
+    ret;
+}}"#,
+        zero = f64_hex(0.0),
+        half = f64_hex(0.5),
+        one = f64_hex(1.0),
+        pinf = f64_hex(f64::INFINITY),
+        qnan = f64_hex(f64::NAN),
+    );
+
+    // FP32 pow(x, y)
+    let _ = writeln!(
+        out,
+        r#"
+.func (.reg .f32 %res) dev_pow_f32(.reg .f32 %x, .reg .f32 %y) {{
+    .reg .pred %p, %p_negx, %p_yint, %p_yodd, %p_infx, %p_infy, %p_gt1, %p_ylt0;
+    .reg .f32 %ax, %yt, %yh, %yf, %lnx, %arg;
+    .reg .u32 %xbits;
+    setp.eq.f32 %p, %y, {zero};
+    @%p bra L_p32_one;
+    setp.eq.f32 %p, %x, {one};
+    @%p bra L_p32_one;
+    testp.notanumber.f32 %p, %x;
+    @%p bra L_p32_nan;
+    testp.notanumber.f32 %p, %y;
+    @%p bra L_p32_nan;
+    mov.b32 %xbits, %x;
+    and.b32 %xbits, %xbits, 0x80000000;
+    setp.ne.u32 %p_negx, %xbits, 0;
+    abs.f32 %ax, %x;
+    testp.infinite.f32 %p_infy, %y;
+    setp.eq.f32 %p_yint, {zero}, {one};
+    setp.eq.f32 %p_yodd, {zero}, {one};
+    @%p_infy bra L_p32_y_done;
+    cvt.rzi.f32.f32 %yt, %y;
+    setp.eq.f32 %p_yint, %y, %yt;
+    @!%p_yint bra L_p32_y_done;
+    mul.rn.f32 %yh, %y, {half};
+    cvt.rmi.f32.f32 %yf, %yh;
+    setp.ne.f32 %p_yodd, %yh, %yf;
+L_p32_y_done:
+    setp.lt.f32 %p_ylt0, %y, {zero};
+    setp.eq.f32 %p, %ax, {zero};
+    @%p bra L_p32_xz;
+    @%p_infy bra L_p32_yi;
+    testp.infinite.f32 %p_infx, %x;
+    @%p_infx bra L_p32_xi;
+    @!%p_negx bra L_p32_fin;
+    @!%p_yint bra L_p32_nan;
+L_p32_fin:
+    {{ .reg .f32 %pa; mov.f32 %pa, %ax; call.uni (%lnx), dev_log_f32, (%pa); }}
+    mul.rn.f32 %arg, %y, %lnx;
+    {{ .reg .f32 %pa; mov.f32 %pa, %arg; call.uni (%res), dev_exp_f32, (%pa); }}
+    @!%p_negx bra L_p32_ret;
+    @%p_yodd neg.f32 %res, %res;
+    ret;
+L_p32_xz:
+    selp.f32 %res, {pinf}, {zero}, %p_ylt0;
+    @!%p_negx bra L_p32_ret;
+    @%p_yodd neg.f32 %res, %res;
+    ret;
+L_p32_xi:
+    selp.f32 %res, {zero}, {pinf}, %p_ylt0;
+    @!%p_negx bra L_p32_ret;
+    @%p_yodd neg.f32 %res, %res;
+    ret;
+L_p32_yi:
+    setp.eq.f32 %p, %ax, {one};
+    @%p bra L_p32_one;
+    setp.gt.f32 %p_gt1, %ax, {one};
+    xor.pred %p, %p_gt1, %p_ylt0;
+    selp.f32 %res, {pinf}, {zero}, %p;
+    ret;
+L_p32_one:
+    mov.f32 %res, {one};
+    ret;
+L_p32_nan:
+    mov.f32 %res, {qnan};
+L_p32_ret:
+    ret;
+}}"#,
+        zero = f32_hex(0.0),
+        half = f32_hex(0.5),
+        one = f32_hex(1.0),
+        pinf = f32_hex(f32::INFINITY),
+        qnan = f32_hex(f32::NAN),
+    );
 }
 
 fn fresh_reg(next_reg: &mut usize) -> String {
@@ -475,6 +739,7 @@ fn fresh_reg(next_reg: &mut usize) -> String {
 fn emit_vec_expr_ptx(
     out: &mut String,
     expr: &VecExpr,
+    temp_regs: &[String],
     next_reg: &mut usize,
     is_f32: bool,
 ) -> String {
@@ -500,15 +765,34 @@ fn emit_vec_expr_ptx(
             let _ = writeln!(out, "    mov.{ft} {r}, %sc{idx};");
             r
         }
+        VecExpr::Temp(idx) => temp_regs[*idx].clone(),
         VecExpr::Unary { op: UnOp::Neg, expr } => {
-            let x = emit_vec_expr_ptx(out, expr, next_reg, is_f32);
+            let x = emit_vec_expr_ptx(out, expr, temp_regs, next_reg, is_f32);
             let r = fresh_reg(next_reg);
             let _ = writeln!(out, "    neg.{ft} {r}, {x};");
             r
         }
+        VecExpr::Unary { op: UnOp::Not, .. } => unreachable!("! not allowed in VecExpr"),
+        VecExpr::Binary {
+            op: BinOp::Mod,
+            lhs,
+            rhs,
+        } => {
+            let a = emit_vec_expr_ptx(out, lhs, temp_regs, next_reg, is_f32);
+            let b = emit_vec_expr_ptx(out, rhs, temp_regs, next_reg, is_f32);
+            let r = fresh_reg(next_reg);
+            let _ = writeln!(
+                out,
+                "    {{ .reg .pred %pa, %pb; .reg .{ft} %q, %qi, %nq; \
+                 div.rn.{ft} %q, {a}, {b}; cvt.rzi.{ft}.{ft} %qi, %q; neg.{ft} %nq, %qi; \
+                 fma.rn.{ft} {r}, %nq, {b}, {a}; testp.finite.{ft} %pa, {a}; \
+                 testp.infinite.{ft} %pb, {b}; and.pred %pa, %pa, %pb; selp.{ft} {r}, {a}, {r}, %pa; }}"
+            );
+            r
+        }
         VecExpr::Binary { op, lhs, rhs } => {
-            let a = emit_vec_expr_ptx(out, lhs, next_reg, is_f32);
-            let b = emit_vec_expr_ptx(out, rhs, next_reg, is_f32);
+            let a = emit_vec_expr_ptx(out, lhs, temp_regs, next_reg, is_f32);
+            let b = emit_vec_expr_ptx(out, rhs, temp_regs, next_reg, is_f32);
             let r = fresh_reg(next_reg);
             let op_name = match op {
                 BinOp::Add => "add.rn",
@@ -522,27 +806,44 @@ fn emit_vec_expr_ptx(
         }
         VecExpr::Builtin { op, args } => match op {
             VecBuiltin::Sqrt => {
-                let a = emit_vec_expr_ptx(out, &args[0], next_reg, is_f32);
+                let a = emit_vec_expr_ptx(out, &args[0], temp_regs, next_reg, is_f32);
                 let r = fresh_reg(next_reg);
                 let _ = writeln!(out, "    sqrt.rn.{ft} {r}, {a};");
                 r
             }
             VecBuiltin::Abs => {
-                let a = emit_vec_expr_ptx(out, &args[0], next_reg, is_f32);
+                let a = emit_vec_expr_ptx(out, &args[0], temp_regs, next_reg, is_f32);
                 let r = fresh_reg(next_reg);
                 let _ = writeln!(out, "    abs.{ft} {r}, {a};");
                 r
             }
+            VecBuiltin::Floor => {
+                let a = emit_vec_expr_ptx(out, &args[0], temp_regs, next_reg, is_f32);
+                let r = fresh_reg(next_reg);
+                let _ = writeln!(out, "    cvt.rmi.{ft}.{ft} {r}, {a};");
+                r
+            }
             VecBuiltin::Min | VecBuiltin::Max => {
-                let a = emit_vec_expr_ptx(out, &args[0], next_reg, is_f32);
-                let b = emit_vec_expr_ptx(out, &args[1], next_reg, is_f32);
+                let a = emit_vec_expr_ptx(out, &args[0], temp_regs, next_reg, is_f32);
+                let b = emit_vec_expr_ptx(out, &args[1], temp_regs, next_reg, is_f32);
                 let r = fresh_reg(next_reg);
                 let inst = if *op == VecBuiltin::Min { "min" } else { "max" };
                 let _ = writeln!(out, "    {inst}.{ft} {r}, {a}, {b};");
                 r
             }
-            VecBuiltin::Exp | VecBuiltin::Log | VecBuiltin::Sin | VecBuiltin::Cos => {
-                let a = emit_vec_expr_ptx(out, &args[0], next_reg, is_f32);
+            VecBuiltin::Pow => {
+                let a = emit_vec_expr_ptx(out, &args[0], temp_regs, next_reg, is_f32);
+                let b = emit_vec_expr_ptx(out, &args[1], temp_regs, next_reg, is_f32);
+                let r = fresh_reg(next_reg);
+                let suf = if is_f32 { "_f32" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "    {{ .reg .{ft} %pa, %pb; mov.{ft} %pa, {a}; mov.{ft} %pb, {b}; call.uni ({r}), dev_pow{suf}, (%pa, %pb); }}"
+                );
+                r
+            }
+            VecBuiltin::Exp | VecBuiltin::Log | VecBuiltin::Sin | VecBuiltin::Cos | VecBuiltin::Tanh => {
+                let a = emit_vec_expr_ptx(out, &args[0], temp_regs, next_reg, is_f32);
                 let r = fresh_reg(next_reg);
                 let suf = if is_f32 { "_f32" } else { "" };
                 match op {
@@ -558,15 +859,18 @@ fn emit_vec_expr_ptx(
                     VecBuiltin::Cos => {
                         let _ = writeln!(out, "    {{ .reg .{ft} %pa; .reg .u32 %pm; mov.{ft} %pa, {a}; mov.u32 %pm, 1; call.uni ({r}), dev_sincos{suf}, (%pa, %pm); }}");
                     }
+                    VecBuiltin::Tanh => {
+                        let _ = writeln!(out, "    {{ .reg .{ft} %pa; mov.{ft} %pa, {a}; call.uni ({r}), dev_tanh{suf}, (%pa); }}");
+                    }
                     _ => unreachable!(),
                 }
                 r
             }
         },
         VecExpr::Fma { op, a, b, c } => {
-            let ra = emit_vec_expr_ptx(out, a, next_reg, is_f32);
-            let rb = emit_vec_expr_ptx(out, b, next_reg, is_f32);
-            let mut rc = emit_vec_expr_ptx(out, c, next_reg, is_f32);
+            let ra = emit_vec_expr_ptx(out, a, temp_regs, next_reg, is_f32);
+            let rb = emit_vec_expr_ptx(out, b, temp_regs, next_reg, is_f32);
+            let mut rc = emit_vec_expr_ptx(out, c, temp_regs, next_reg, is_f32);
             if *op == FmaOp::Fmsub {
                 let nc = fresh_reg(next_reg);
                 let _ = writeln!(out, "    neg.{ft} {nc}, {rc};");
@@ -676,28 +980,36 @@ fn emit_vec_plan_kernel(out: &mut String, idx: usize, plan: &VecPlan) {
     let acc_reg = if is_f32 { "%acc32" } else { "%acc" };
     let mut expr_body = String::new();
     let mut next_reg = 0usize;
-    let res_reg = match &plan.kind {
-        VecLoopKind::Elementwise { expr } => {
-            emit_vec_expr_ptx(&mut expr_body, expr, &mut next_reg, is_f32)
-        }
-        VecLoopKind::ReduceSum { term, .. } => {
-            if let VecExpr::Binary {
-                op: BinOp::Mul,
-                lhs,
-                rhs,
-            } = term
-            {
-                let a = emit_vec_expr_ptx(&mut expr_body, lhs, &mut next_reg, is_f32);
-                let b = emit_vec_expr_ptx(&mut expr_body, rhs, &mut next_reg, is_f32);
-                let _ = writeln!(expr_body, "    fma.rn.{ft} {acc_reg}, {a}, {b}, {acc_reg};");
-                acc_reg.to_string()
-            } else {
-                let t = emit_vec_expr_ptx(&mut expr_body, term, &mut next_reg, is_f32);
-                let _ = writeln!(expr_body, "    add.rn.{ft} {acc_reg}, {acc_reg}, {t};");
-                acc_reg.to_string()
-            }
-        }
+    let mut temp_regs = Vec::with_capacity(plan.temps.len());
+    for texpr in &plan.temps {
+        let r = emit_vec_expr_ptx(&mut expr_body, texpr, &temp_regs, &mut next_reg, is_f32);
+        temp_regs.push(r);
+    }
+    let stores: &[VecStore] = match &plan.kind {
+        VecLoopKind::Elementwise { stores } | VecLoopKind::ReduceSum { stores, .. } => stores,
     };
+    let mut store_regs = Vec::with_capacity(stores.len());
+    for st in stores {
+        store_regs.push((
+            st.access,
+            emit_vec_expr_ptx(&mut expr_body, &st.expr, &temp_regs, &mut next_reg, is_f32),
+        ));
+    }
+    if let VecLoopKind::ReduceSum { term, .. } = &plan.kind {
+        if let VecExpr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } = term
+        {
+            let a = emit_vec_expr_ptx(&mut expr_body, lhs, &temp_regs, &mut next_reg, is_f32);
+            let b = emit_vec_expr_ptx(&mut expr_body, rhs, &temp_regs, &mut next_reg, is_f32);
+            let _ = writeln!(expr_body, "    fma.rn.{ft} {acc_reg}, {a}, {b}, {acc_reg};");
+        } else {
+            let t = emit_vec_expr_ptx(&mut expr_body, term, &temp_regs, &mut next_reg, is_f32);
+            let _ = writeln!(expr_body, "    add.rn.{ft} {acc_reg}, {acc_reg}, {t};");
+        }
+    }
     if next_reg > 0 {
         let _ = writeln!(out, "    .reg .{ft} %f<{next_reg}>;");
     }
@@ -734,9 +1046,14 @@ fn emit_vec_plan_kernel(out: &mut String, idx: usize, plan: &VecPlan) {
     }
 
     let mut used_elems = vec![false; n_vecs];
-    match &plan.kind {
-        VecLoopKind::Elementwise { expr } => collect_vec_elems(expr, &mut used_elems),
-        VecLoopKind::ReduceSum { term, .. } => collect_vec_elems(term, &mut used_elems),
+    for texpr in &plan.temps {
+        collect_vec_elems(texpr, &mut used_elems);
+    }
+    for st in stores {
+        collect_vec_elems(&st.expr, &mut used_elems);
+    }
+    if let VecLoopKind::ReduceSum { term, .. } = &plan.kind {
+        collect_vec_elems(term, &mut used_elems);
     }
 
     let _ = writeln!(out, "L_vp_{idx}_loop:\n    setp.ge.u64 %p, %idx, %len;\n    @%p bra L_vp_{idx}_after;\n    shl.b64 %off, %idx, {shift};");
@@ -749,11 +1066,11 @@ fn emit_vec_plan_kernel(out: &mut String, idx: usize, plan: &VecPlan) {
         }
     }
     out.push_str(&expr_body);
-    if !is_reduce {
-        let _ = writeln!(
-            out,
-            "    add.u64 %a0, %ptr0, %off;\n    st.global.{ft} [%a0], {res_reg};"
-        );
+    for (sa, sreg) in store_regs {
+        if !used_elems[sa] {
+            let _ = writeln!(out, "    add.u64 %a{sa}, %ptr{sa}, %off;");
+        }
+        let _ = writeln!(out, "    st.global.{ft} [%a{sa}], {sreg};");
     }
     let _ = writeln!(
         out,
@@ -772,7 +1089,7 @@ fn emit_vec_plan_kernel(out: &mut String, idx: usize, plan: &VecPlan) {
     let _ = writeln!(out, "    ret;\n}}");
 }
 
-pub fn emit_ptx_module(plans: &[&VecPlan]) -> String {
+pub fn emit_ptx_module(plans: &[&VecPlan], strict_fp32: bool) -> String {
     let mut out = String::with_capacity(16384);
     out.push_str(".version 7.8\n.target sm_80\n.address_size 64\n");
     emit_dev_funcs(&mut out);
@@ -1036,11 +1353,145 @@ L_s32_after:
     emit_block_reduce_ptx(&mut out, 256);
     out.push_str("    ret;\n}\n");
 
-    // k_matmul32(a, b, c, m, k, n) - 64x64 CTA tile, 4 warps (128 threads), TF32 Tensor Core WMMA (m16n16k8)
-    // Shares a single 16KB smem buffer between sA[0..1280]+sB[1280..2368] and epilogue sC[0..4096] for high SM occupancy.
-    let _ = writeln!(
-        out,
-        r#"
+    if strict_fp32 {
+        // k_matmul32_fp32(a, b, c, m, k, n) - 32x32 CTA tile, 16x16 threads (2x2 register blocking), pure IEEE-754 .f32 fma.rn.f32
+        let _ = writeln!(
+            out,
+            r#"
+.visible .entry k_matmul32_fp32(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,
+    .param .u64 p_m, .param .u64 p_k, .param .u64 p_n
+) {{
+    .shared .align 16 .f32 sA[544];
+    .shared .align 16 .f32 sB[528];
+    .reg .pred %p, %p2;
+    .reg .u32 %tx, %ty, %bx, %by, %kk, %r, %c, %sidx;
+    .reg .u64 %pa, %pb, %pc, %m, %k, %n, %bm, %bn, %tk, %gr, %gc, %off, %addr, %sbA, %sbB;
+    .reg .f32 %a0, %a1, %b0, %b1, %c00, %c01, %c10, %c11, %v;
+    ld.param.u64 %pa, [p_a];
+    ld.param.u64 %pb, [p_b];
+    ld.param.u64 %pc, [p_c];
+    ld.param.u64 %m, [p_m];
+    ld.param.u64 %k, [p_k];
+    ld.param.u64 %n, [p_n];
+    mov.u32 %tx, %tid.x;
+    mov.u32 %ty, %tid.y;
+    mov.u32 %bx, %ctaid.x;
+    mov.u32 %by, %ctaid.y;
+    mul.wide.u32 %bm, %by, 32;
+    mul.wide.u32 %bn, %bx, 32;
+    mov.u64 %sbA, sA;
+    mov.u64 %sbB, sB;
+    mov.f32 %c00, 0f00000000; mov.f32 %c01, 0f00000000;
+    mov.f32 %c10, 0f00000000; mov.f32 %c11, 0f00000000;
+    mov.u64 %tk, 0;
+L_s_tile:
+    setp.ge.u64 %p, %tk, %k;
+    @%p bra L_s_done;
+    // Load A rows ty and ty+16, col tx (stride 17)
+    cvt.u64.u32 %gc, %tx; add.u64 %gc, %tk, %gc;
+    cvt.u64.u32 %gr, %ty; add.u64 %gr, %bm, %gr;
+    setp.lt.u64 %p2, %gr, %m;
+    setp.lt.and.u64 %p2, %gc, %k, %p2;
+    mov.f32 %v, 0f00000000;
+    @!%p2 bra L_s_a0;
+    mad.lo.u64 %off, %gr, %k, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pa, %off;
+    ld.global.f32 %v, [%addr];
+L_s_a0:
+    mad.lo.u32 %sidx, %ty, 17, %tx; mul.wide.u32 %off, %sidx, 4; add.u64 %addr, %sbA, %off;
+    st.shared.f32 [%addr], %v;
+    add.u64 %gr, %gr, 16;
+    setp.lt.u64 %p2, %gr, %m;
+    setp.lt.and.u64 %p2, %gc, %k, %p2;
+    mov.f32 %v, 0f00000000;
+    @!%p2 bra L_s_a1;
+    mad.lo.u64 %off, %gr, %k, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pa, %off;
+    ld.global.f32 %v, [%addr];
+L_s_a1:
+    add.u32 %sidx, %sidx, 272; mul.wide.u32 %off, %sidx, 4; add.u64 %addr, %sbA, %off;
+    st.shared.f32 [%addr], %v;
+    // Load B row ty, cols tx and tx+16 (stride 33)
+    cvt.u64.u32 %gr, %ty; add.u64 %gr, %tk, %gr;
+    cvt.u64.u32 %gc, %tx; add.u64 %gc, %bn, %gc;
+    setp.lt.u64 %p2, %gr, %k;
+    setp.lt.and.u64 %p2, %gc, %n, %p2;
+    mov.f32 %v, 0f00000000;
+    @!%p2 bra L_s_b0;
+    mad.lo.u64 %off, %gr, %n, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pb, %off;
+    ld.global.f32 %v, [%addr];
+L_s_b0:
+    mad.lo.u32 %sidx, %ty, 33, %tx; mul.wide.u32 %off, %sidx, 4; add.u64 %addr, %sbB, %off;
+    st.shared.f32 [%addr], %v;
+    add.u64 %gc, %gc, 16;
+    setp.lt.u64 %p2, %gr, %k;
+    setp.lt.and.u64 %p2, %gc, %n, %p2;
+    mov.f32 %v, 0f00000000;
+    @!%p2 bra L_s_b1;
+    mad.lo.u64 %off, %gr, %n, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pb, %off;
+    ld.global.f32 %v, [%addr];
+L_s_b1:
+    add.u32 %sidx, %sidx, 16; mul.wide.u32 %off, %sidx, 4; add.u64 %addr, %sbB, %off;
+    st.shared.f32 [%addr], %v;
+    bar.sync 0;
+    mov.u32 %kk, 0;
+L_s_k:
+    mad.lo.u32 %r, %ty, 17, %kk; mul.wide.u32 %off, %r, 4; add.u64 %addr, %sbA, %off;
+    ld.shared.f32 %a0, [%addr];
+    ld.shared.f32 %a1, [%addr+1088];
+    mad.lo.u32 %c, %kk, 33, %tx; mul.wide.u32 %off, %c, 4; add.u64 %addr, %sbB, %off;
+    ld.shared.f32 %b0, [%addr];
+    ld.shared.f32 %b1, [%addr+64];
+    fma.rn.f32 %c00, %a0, %b0, %c00;
+    fma.rn.f32 %c01, %a0, %b1, %c01;
+    fma.rn.f32 %c10, %a1, %b0, %c10;
+    fma.rn.f32 %c11, %a1, %b1, %c11;
+    add.u32 %kk, %kk, 1;
+    setp.lt.u32 %p, %kk, 16;
+    @%p bra L_s_k;
+    bar.sync 0;
+    add.u64 %tk, %tk, 16;
+    bra L_s_tile;
+L_s_done:
+    cvt.u64.u32 %gr, %ty; add.u64 %gr, %bm, %gr;
+    cvt.u64.u32 %gc, %tx; add.u64 %gc, %bn, %gc;
+    setp.ge.u64 %p, %gr, %m;
+    @%p bra L_s_row1;
+    setp.ge.u64 %p, %gc, %n;
+    @%p bra L_s_r0c1;
+    mad.lo.u64 %off, %gr, %n, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pc, %off;
+    st.global.f32 [%addr], %c00;
+L_s_r0c1:
+    add.u64 %gc, %gc, 16;
+    setp.ge.u64 %p, %gc, %n;
+    @%p bra L_s_row1_reset;
+    mad.lo.u64 %off, %gr, %n, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pc, %off;
+    st.global.f32 [%addr], %c01;
+L_s_row1_reset:
+    cvt.u64.u32 %gc, %tx; add.u64 %gc, %bn, %gc;
+L_s_row1:
+    add.u64 %gr, %gr, 16;
+    setp.ge.u64 %p, %gr, %m;
+    @%p bra L_s_ret;
+    setp.ge.u64 %p, %gc, %n;
+    @%p bra L_s_r1c1;
+    mad.lo.u64 %off, %gr, %n, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pc, %off;
+    st.global.f32 [%addr], %c10;
+L_s_r1c1:
+    add.u64 %gc, %gc, 16;
+    setp.ge.u64 %p, %gc, %n;
+    @%p bra L_s_ret;
+    mad.lo.u64 %off, %gr, %n, %gc; shl.b64 %off, %off, 2; add.u64 %addr, %pc, %off;
+    st.global.f32 [%addr], %c11;
+L_s_ret:
+    ret;
+}}"#
+        );
+    } else {
+        // k_matmul32(a, b, c, m, k, n) - 64x64 CTA tile, 4 warps (128 threads), TF32 Tensor Core WMMA (m16n16k8)
+        // Shares a single 16KB smem buffer between sA[0..1280]+sB[1280..2368] and epilogue sC[0..4096] for high SM occupancy.
+        let _ = writeln!(
+            out,
+            r#"
 .visible .entry k_matmul32(
     .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,
     .param .u64 p_m, .param .u64 p_k, .param .u64 p_n
@@ -1299,7 +1750,8 @@ L_w_stcn:
 L_w_ret:
     ret;
 }}"#
-    );
+        );
+    }
 
     for (idx, plan) in plans.iter().enumerate() {
         emit_vec_plan_kernel(&mut out, idx, plan);
@@ -1335,17 +1787,24 @@ mod tests {
                 },
             ],
             scalars: vec![],
+            temps: vec![VecExpr::Builtin {
+                op: VecBuiltin::Tanh,
+                args: vec![VecExpr::VecElem(1)],
+            }],
             kind: VecLoopKind::Elementwise {
-                expr: VecExpr::Builtin {
-                    op: VecBuiltin::Sin,
-                    args: vec![VecExpr::VecElem(1)],
-                },
+                stores: vec![VecStore {
+                    access: 0,
+                    expr: VecExpr::Builtin {
+                        op: VecBuiltin::Pow,
+                        args: vec![VecExpr::Temp(0), VecExpr::Const(2.0)],
+                    },
+                }],
             },
             is_f32: false,
         };
         let mut plan32 = plan.clone();
         plan32.is_f32 = true;
-        let ptx = emit_ptx_module(&[&plan, &plan32]);
+        let ptx = emit_ptx_module(&[&plan, &plan32], false);
         assert!(ptx.contains(".version 7.8"));
         assert!(ptx.contains(".target sm_80"));
         assert!(ptx.contains(".visible .entry k_dot"));
@@ -1353,12 +1812,15 @@ mod tests {
         assert!(ptx.contains(".visible .entry k_matmul"));
         assert!(ptx.contains(".visible .entry k_dot32"));
         assert!(ptx.contains(".visible .entry k_sum32"));
-        assert!(ptx.contains(".visible .entry k_matmul32"));
+        assert!(ptx.contains(".visible .entry k_matmul32("));
         assert!(ptx.contains("wmma.mma.sync.aligned.row.row.m16n16k8.f32.tf32.tf32.f32"));
         assert!(ptx.contains(".visible .entry k_vp_0"));
         assert!(ptx.contains(".visible .entry k_vp_1"));
-        assert!(ptx.contains("dev_sincos"));
-        assert!(ptx.contains("dev_sincos_f32"));
+        assert!(ptx.contains("dev_tanh") && ptx.contains("dev_pow_f32"));
         assert!(ptx.ends_with('\0'));
+
+        let strict_ptx = emit_ptx_module(&[&plan32], true);
+        assert!(strict_ptx.contains(".visible .entry k_matmul32_fp32("));
+        assert!(!strict_ptx.contains("wmma.mma"));
     }
 }
