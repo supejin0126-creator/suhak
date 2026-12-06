@@ -2,10 +2,18 @@
 
 use std::fmt::Write;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Matmul32Mode {
+    #[default]
+    Tf32Wmma,
+    Fp16Wmma,
+    StrictFp32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompileOptions {
     pub trace_tier: bool,
-    pub strict_fp32: bool,
+    pub matmul32_mode: Matmul32Mode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,6 +83,13 @@ pub enum Builtin {
     Sum,
     Matmul,
     Matmul32,
+    MatmulInto,
+    Transpose,
+    Argmax,
+    Rand,
+    Randn,
+    Rand32,
+    Randn32,
     Len,
     Clock,
     Print,
@@ -101,6 +116,13 @@ impl Builtin {
             "sum" => Some(Self::Sum),
             "matmul" => Some(Self::Matmul),
             "matmul32" => Some(Self::Matmul32),
+            "matmul_into" => Some(Self::MatmulInto),
+            "transpose" => Some(Self::Transpose),
+            "argmax" => Some(Self::Argmax),
+            "rand" => Some(Self::Rand),
+            "randn" => Some(Self::Randn),
+            "rand32" => Some(Self::Rand32),
+            "randn32" => Some(Self::Randn32),
             "len" => Some(Self::Len),
             "clock" => Some(Self::Clock),
             "print" => Some(Self::Print),
@@ -283,6 +305,16 @@ pub enum TypedStmt {
     },
     Print(TypedExpr),
     Expr(TypedExpr),
+    /// In-place `C = A * B + beta * C` (`C, A, B` all `Vec` or all `Vec32`).
+    MatmulInto {
+        c: TypedExpr,
+        a: TypedExpr,
+        b: TypedExpr,
+        m: TypedExpr,
+        k: TypedExpr,
+        n: TypedExpr,
+        beta: TypedExpr,
+    },
     /// Auto-vectorized (optionally fused) `for i in start..end` pure-math loop produced by `opt`.
     VecLoop(VecPlan),
 }
@@ -515,6 +547,27 @@ fn fmt_stmts(out: &mut String, stmts: &[TypedStmt], indent: usize) {
             }
             TypedStmt::Expr(e) => {
                 let _ = writeln!(out, "{pad}{}", fmt_expr(e));
+            }
+            TypedStmt::MatmulInto {
+                c,
+                a,
+                b,
+                m,
+                k,
+                n,
+                beta,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}matmul_into({}, {}, {}, {}, {}, {}, {})",
+                    fmt_expr(c),
+                    fmt_expr(a),
+                    fmt_expr(b),
+                    fmt_expr(m),
+                    fmt_expr(k),
+                    fmt_expr(n),
+                    fmt_expr(beta)
+                );
             }
             TypedStmt::VecLoop(plan) => {
                 let prec = if plan.is_f32 { "f32" } else { "f64" };
