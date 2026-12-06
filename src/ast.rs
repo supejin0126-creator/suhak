@@ -5,6 +5,7 @@ use std::fmt::Write;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompileOptions {
     pub trace_tier: bool,
+    pub strict_fp32: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +35,7 @@ impl Type {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
+    Not,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +44,15 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
     Eq,
     Ne,
     Lt,
     Le,
     Gt,
     Ge,
+    And,
+    Or,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +67,9 @@ pub enum Builtin {
     Cos,
     Exp,
     Log,
+    Pow,
+    Tanh,
+    Floor,
     Fma,
     Dot,
     Sum,
@@ -85,6 +93,9 @@ impl Builtin {
             "cos" => Some(Self::Cos),
             "exp" => Some(Self::Exp),
             "log" => Some(Self::Log),
+            "pow" => Some(Self::Pow),
+            "tanh" => Some(Self::Tanh),
+            "floor" => Some(Self::Floor),
             "fma" => Some(Self::Fma),
             "dot" => Some(Self::Dot),
             "sum" => Some(Self::Sum),
@@ -151,6 +162,12 @@ pub enum Stmt {
         cond: Expr,
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
     },
     Return {
         value: Option<Expr>,
@@ -257,6 +274,8 @@ pub enum TypedStmt {
         then_body: Vec<TypedStmt>,
         else_body: Vec<TypedStmt>,
     },
+    Break,
+    Continue,
     Return(Option<TypedExpr>),
     VoidCall {
         func: FnId,
@@ -264,7 +283,7 @@ pub enum TypedStmt {
     },
     Print(TypedExpr),
     Expr(TypedExpr),
-    /// Auto-vectorized `for i in start..end` pure-math loop produced by `opt`.
+    /// Auto-vectorized (optionally fused) `for i in start..end` pure-math loop produced by `opt`.
     VecLoop(VecPlan),
 }
 
@@ -316,9 +335,17 @@ pub struct VecAccess {
     pub base: Option<TypedExpr>,
 }
 
-/// Vectorized execution plan for pure-math `for i in start..end` loops.
-/// `accesses` lists unique `(vec, base)` accesses (for `Elementwise`, `accesses[0]` is `dst`).
+/// Elementwise write target inside a `VecPlan`: `accesses[access][i] = expr`.
+#[derive(Debug, Clone)]
+pub struct VecStore {
+    pub access: usize,
+    pub expr: VecExpr,
+}
+
+/// Vectorized execution plan for pure-math `for i in start..end` loops (single or fused).
+/// `accesses` lists unique `(vec, base)` accesses.
 /// `scalars` lists pure loop-invariant `Num` expressions evaluated once after `end > start` check.
+/// `temps` is a strict DAG (`Temp(j)` inside `temps[k]` requires `j < k`) computed once per lane.
 /// `is_f32` is true when all `accesses` are `Type::Vec32`, false when all are `Type::Vec`.
 #[derive(Debug, Clone)]
 pub struct VecPlan {
@@ -326,16 +353,21 @@ pub struct VecPlan {
     pub end: TypedExpr,
     pub accesses: Vec<VecAccess>,
     pub scalars: Vec<TypedExpr>,
+    pub temps: Vec<VecExpr>,
     pub kind: VecLoopKind,
     pub is_f32: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum VecLoopKind {
-    /// `accesses[0]` written with `expr`
-    Elementwise { expr: VecExpr },
-    /// `acc = acc + term`
-    ReduceSum { acc: VarId, term: VecExpr },
+    /// One or more elementwise writes `accesses[s.access][i] = s.expr`.
+    Elementwise { stores: Vec<VecStore> },
+    /// Zero or more elementwise writes plus scalar sum reduction `acc = acc + term`.
+    ReduceSum {
+        stores: Vec<VecStore>,
+        acc: VarId,
+        term: VecExpr,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +380,9 @@ pub enum VecBuiltin {
     Cos,
     Exp,
     Log,
+    Pow,
+    Tanh,
+    Floor,
 }
 
 #[derive(Debug, Clone)]
@@ -357,12 +392,14 @@ pub enum VecExpr {
     VecElem(usize),
     /// Broadcast of `plan.scalars[idx]`.
     Scalar(usize),
+    /// Intermediate `plan.temps[idx]` computed once in register at loop step `i`.
+    Temp(usize),
     Unary {
-        op: UnOp,
+        op: UnOp, // Neg only in VecPlan
         expr: Box<VecExpr>,
     },
     Binary {
-        op: BinOp, // Add, Sub, Mul, Div only
+        op: BinOp, // Add, Sub, Mul, Div, Mod
         lhs: Box<VecExpr>,
         rhs: Box<VecExpr>,
     },
@@ -457,6 +494,12 @@ fn fmt_stmts(out: &mut String, stmts: &[TypedStmt], indent: usize) {
                     let _ = writeln!(out, "{pad}}}");
                 }
             }
+            TypedStmt::Break => {
+                let _ = writeln!(out, "{pad}break");
+            }
+            TypedStmt::Continue => {
+                let _ = writeln!(out, "{pad}continue");
+            }
             TypedStmt::Return(Some(e)) => {
                 let _ = writeln!(out, "{pad}return {}", fmt_expr(e));
             }
@@ -490,21 +533,44 @@ fn fmt_stmts(out: &mut String, stmts: &[TypedStmt], indent: usize) {
                     .enumerate()
                     .map(|(i, e)| format!("s{i}={}", fmt_expr(e)))
                     .collect();
+                let tmps: Vec<String> = plan
+                    .temps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| format!("t{i}={}", fmt_vexpr(e)))
+                    .collect();
+                let fmt_stores = |stores: &[VecStore]| -> String {
+                    stores
+                        .iter()
+                        .map(|st| format!("a{} = {}", st.access, fmt_vexpr(&st.expr)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
                 let body = match &plan.kind {
-                    VecLoopKind::Elementwise { expr } => {
-                        format!("Elementwise(a0 = {})", fmt_vexpr(expr))
+                    VecLoopKind::Elementwise { stores } => {
+                        format!("Elementwise({})", fmt_stores(stores))
                     }
-                    VecLoopKind::ReduceSum { acc, term } => {
-                        format!("ReduceSum(v{} += {})", acc.0, fmt_vexpr(term))
+                    VecLoopKind::ReduceSum { stores, acc, term } => {
+                        if stores.is_empty() {
+                            format!("ReduceSum(v{} += {})", acc.0, fmt_vexpr(term))
+                        } else {
+                            format!(
+                                "FusedReduce({}; v{} += {})",
+                                fmt_stores(stores),
+                                acc.0,
+                                fmt_vexpr(term)
+                            )
+                        }
                     }
                 };
                 let _ = writeln!(
                     out,
-                    "{pad}VecPlan<{prec}>({}..{}, vecs=[{}], scalars=[{}]) {{ {body} }}",
+                    "{pad}VecPlan<{prec}>({}..{}, vecs=[{}], scalars=[{}], temps=[{}]) {{ {body} }}",
                     fmt_expr(&plan.start),
                     fmt_expr(&plan.end),
                     accs.join(", "),
                     scs.join(", "),
+                    tmps.join(", "),
                 );
             }
         }
@@ -520,6 +586,7 @@ fn fmt_expr(e: &TypedExpr) -> String {
             format!("{}[{}]", fmt_expr(target), fmt_expr(index))
         }
         TypedExprKind::Unary { op: UnOp::Neg, expr } => format!("(-{})", fmt_expr(expr)),
+        TypedExprKind::Unary { op: UnOp::Not, expr } => format!("(!{})", fmt_expr(expr)),
         TypedExprKind::Binary { op, lhs, rhs } => {
             format!("({} {op:?} {})", fmt_expr(lhs), fmt_expr(rhs))
         }
@@ -542,7 +609,9 @@ fn fmt_vexpr(e: &VecExpr) -> String {
         VecExpr::Const(v) => format!("{v}"),
         VecExpr::VecElem(i) => format!("a{i}"),
         VecExpr::Scalar(i) => format!("s{i}"),
+        VecExpr::Temp(i) => format!("t{i}"),
         VecExpr::Unary { op: UnOp::Neg, expr } => format!("(-{})", fmt_vexpr(expr)),
+        VecExpr::Unary { op: UnOp::Not, expr } => format!("(!{})", fmt_vexpr(expr)),
         VecExpr::Binary { op, lhs, rhs } => {
             format!("({} {op:?} {})", fmt_vexpr(lhs), fmt_vexpr(rhs))
         }
