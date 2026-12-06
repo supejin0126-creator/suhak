@@ -1723,11 +1723,23 @@ impl<'a> Compiler<'a> {
         self.a.mov_mi32(RSP, 120, 2);
         self.a.bind(lbl_beta_classified);
 
+        let lbl_mm_gpu = self.a.new_label();
+        let lbl_mm_cpu = self.a.new_label();
+        // Guard CUDA maxGridSize[1] = 65535 so tall matrices fall back to CPU without wasted HtoD.
+        let tile_m: i64 = if is_f32 {
+            match self.opts.matmul32_mode {
+                Matmul32Mode::StrictFp32 => 32,
+                Matmul32Mode::Tf32Wmma => 64,
+                Matmul32Mode::Fp16Wmma => 128,
+            }
+        } else {
+            16
+        };
+        self.a.cmp_ri(R14, (65535 * tile_m) as i32);
+        self.a.jcc(Cc::A, lbl_mm_cpu);
         self.a.mov_rr(RAX, R14);
         self.a.imul_rr(RAX, R15);
         self.a.imul_rr(RAX, RBX);
-        let lbl_mm_gpu = self.a.new_label();
-        let lbl_mm_cpu = self.a.new_label();
         self.a.jo(lbl_mm_gpu);
         self.a.mov_ri64(RCX, gpu_thresh as u64);
         self.a.cmp_rr(RAX, RCX);
@@ -3275,6 +3287,9 @@ impl<'a> Compiler<'a> {
 
         let lbl_gpu = self.a.new_label();
         let lbl_cpu = self.a.new_label();
+        // Guard CUDA maxGridSize[1] = 65535 (tile_h = 32 -> max rows = 2_097_120).
+        self.a.cmp_ri(R13, 65535 * 32);
+        self.a.jcc(Cc::A, lbl_cpu);
         self.a.mov_ri64(RCX, GPU_VEC_THRESH as u64);
         self.a.cmp_rr(RSI, RCX);
         self.a.jcc(Cc::Ge, lbl_gpu);
