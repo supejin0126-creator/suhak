@@ -133,7 +133,7 @@ Bug reports and pull requests are welcome. Benchmark results from other hardware
 
 ## License
 
-TODO: no license has been chosen yet.
+Licensed under the [GNU General Public License v3.0](LICENSE).
 
 ---
 
